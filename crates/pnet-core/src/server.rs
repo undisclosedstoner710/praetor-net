@@ -195,6 +195,12 @@ pub struct Server {
 
 impl Server {
     pub fn new(cfg: ServerConfig, server_sk: Vec<u8>) -> Result<Self> {
+        if cfg.protocol == Protocol::Game && cfg.max_sessions > crate::game_protocol::MAX_PLAYERS {
+            bail!(
+                "game protocol supports at most {} sessions; set --sessions 2048 or lower",
+                crate::game_protocol::MAX_PLAYERS
+            );
+        }
         let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)
             .parse()
             .context("invalid bind address")?;
@@ -1491,6 +1497,19 @@ mod tests {
         let cfg = ServerConfig::default();
         assert!(cfg.max_sessions <= SLOT_COUNT);
         assert!(cfg.max_entities <= proto::MAX_ENTITIES);
+    }
+
+    #[test]
+    fn game_mode_rejects_more_than_schema_players() {
+        let cfg = ServerConfig {
+            protocol: Protocol::Game,
+            max_sessions: crate::game_protocol::MAX_PLAYERS + 1,
+            ..Default::default()
+        };
+        let error = Server::new(cfg, vec![0u8; crate::crypto::SERVER_SK_LEN])
+            .err()
+            .expect("game mode must reject too many sessions");
+        assert!(error.to_string().contains("at most"));
     }
 
     #[test]

@@ -30,11 +30,11 @@ It is built to remove the two limits that hold most game transports back:
    optional 11-byte-per-player compact snapshot.
 
 The result is a stack that can hold a fixed 8,192-session shard, keep every
-client synchronised at about 18.7 snapshots per second, and run eight snapshot
+client synchronised at about 18.6 snapshots per second, and run eight snapshot
 senders in parallel without a mutex on the 20 Hz path.
 
 **This repository is the networking stack, not a game.** It contains no game
-client, game server, launcher, mod, map or game content. The optional
+client, game-rules server, launcher, mod, map or game content. The optional
 game-protocol schema is a generic wire contract for an adapter that you own.
 
 ---
@@ -74,7 +74,7 @@ product. Version 1.0 will freeze the wire format and add the items in the
 What is proven today:
 
 - 8,192 encrypted UDP clients on one shard, all welcomed and synced.
-- 18.67 snapshots per second per client at 8,192 sessions.
+- 18.55 snapshots per second per client at 8,192 sessions.
 - 0 client errors, 0 server send errors and 0 protocol violations in the
   headline run.
 - A full unit and integration test suite, including a real handshake, encrypted
@@ -108,16 +108,16 @@ fake counters.
 | Welcomed | **8,192** |
 | Synced (echo within 3 m) | **8,192** |
 | Saw a peer in a snapshot | 8,192 |
-| Snapshot rate per client | **18.665 Hz** |
-| RTT average / p95 | **59.3 / 96 ms** |
-| Client inputs | 1,601,368 |
-| Client snapshots received | 3,058,104 |
-| Server snapshots sent | 6,400,471 |
+| Snapshot rate per client | **18.554 Hz** |
+| RTT average / p95 | **57.4 / 99 ms** |
+| Client inputs | 1,600,955 |
+| Client snapshots received | 3,039,889 |
+| Server snapshots sent | 6,439,868 |
 | Client errors | **0** |
 | Server send / receive errors | **0 / 0** |
 | Protocol violations | **0** |
-| Snapshot pass maximum | 28 ms |
-| Event-loop maximum lag | **87 ms** |
+| Snapshot pass maximum | 34 ms |
+| Event-loop maximum lag | **115 ms** |
 | Server lifetime | 60 s (20 s load + idle tail) |
 
 Hardware: Windows, 32 logical cores, 64 GB RAM, loopback, release build with
@@ -125,11 +125,11 @@ thin LTO. The server used 8 snapshot threads, a 30 Hz tick, a 20 Hz snapshot,
 80 m interest radius and 24 entities. The client used 16 threads and 10 Hz
 input. Raw reports:
 
-- [`docs/benchmarks/load-8192-v6.json`](docs/benchmarks/load-8192-v6.json)
-- [`docs/benchmarks/server-8192-v6.json`](docs/benchmarks/server-8192-v6.json)
+- [`docs/benchmarks/load-8192-final.json`](docs/benchmarks/load-8192-final.json)
+- [`docs/benchmarks/server-8192-final.json`](docs/benchmarks/server-8192-final.json)
 
-The server wrote 2.07 GB and read 115.5 MB over its 60 s lifetime, including the
-idle tail after the clients stopped. That is about 276 Mbit/s cumulative
+The server wrote 2.09 GB and read 115.5 MB over its 60 s lifetime, including the
+idle tail after the clients stopped. That is about 278 Mbit/s cumulative
 average, not a steady-state peak. See [Benchmarks](#benchmarks) for the method,
 the earlier scaling curve and the caveats.
 
@@ -246,6 +246,11 @@ flowchart TB
 | `pnet-load` | Real encrypted client swarm and sync verifier |
 | `vendor/praetor-rs` | Vendored hybrid post-quantum primitives used by `pnet-core` |
 
+The vendored Praetor crate is kept intact rather than trimmed to the two modules
+that pnet links (`praetor::xwing` and `praetor::util`). Keeping the upstream
+construction, tests and license together makes the cryptographic dependency
+easier to audit.
+
 Inside `pnet-core`:
 
 ```text
@@ -322,7 +327,7 @@ Compact mode is the high-scale path. It does not need a game schema.
 - fragmentation for messages above one datagram
 
 The schema is a local module, `game_protocol.rs`. It is not tied to a game
-engine, title or game server. See [Game protocol](#game-protocol) and
+engine, title or game-rules server. See [Game protocol](#game-protocol) and
 [`docs/GAME_PROTOCOL.md`](docs/GAME_PROTOCOL.md).
 
 ### Reliable channel
@@ -385,6 +390,9 @@ This writes:
 - `keys/server.pub` — 1,216-byte public key; give it to every client
 - `keys/server.key` — 2,432-byte secret; never commit or share it
 
+On Unix, `keygen` sets the secret file to mode `0600`. The `chmod` above is a
+belt-and-braces check.
+
 ### Run a compact shard
 
 Terminal 1:
@@ -419,7 +427,7 @@ rate of at least 15 Hz, and zero errors.
 ```bash
 ./target/release/pnet-server serve \
   --key keys/server.key --port 39400 \
-  --protocol game --radius 100 --entities 16 \
+  --protocol game --sessions 2048 --radius 100 --entities 16 \
   --vehicle-radius 450 --vehicles 48 \
   --seconds 60
 ```
@@ -461,7 +469,7 @@ pnet-server serve [options]
 | `--port` | `39400` | UDP port |
 | `--key` | `keys/server.key` | Server secret key |
 | `--protocol` | `compact` | `compact` or `game` (aliases: `full`, `protocol8`, `pnet8`) |
-| `--sessions` | `8192` | Slots to open, 1..8192 |
+| `--sessions` | `8192` | Slots to open, 1..8192; game mode is capped at 2,048 |
 | `--tick-hz` | `30` | Authoritative tick rate |
 | `--snapshot-hz` | `20` | Snapshot rate |
 | `--radius` | `80` | Player interest radius, metres |
@@ -607,8 +615,9 @@ pnet owns:
 - reliable control and fragmentation
 - the authoritative echo used for sync checks
 
-The reference server implements the world, vehicles and NPCs needed to prove
-the protocol. It does not contain a game, a map, a launcher or game content.
+The reference networking server implements the world, vehicles and NPCs needed
+to prove the protocol. It does not contain game rules, a map, a launcher or game
+content.
 
 See [`docs/GAME_PROTOCOL.md`](docs/GAME_PROTOCOL.md) for message flow and
 integration notes.
@@ -622,9 +631,9 @@ integration notes.
 A shard is one process with a fixed 8,192-session table. The design is sized
 for one packet thread plus N snapshot threads. On the reference machine:
 
-- 8 snapshot threads reached 18.67 Hz at 8,192 sessions.
-- The 20 Hz snapshot pass peaked at 28 ms.
-- The event loop peaked at 87 ms.
+- 8 snapshot threads reached 18.55 Hz at 8,192 sessions.
+- The 20 Hz snapshot pass peaked at 34 ms.
+- The event loop peaked at 115 ms.
 - The server had zero send, receive and protocol errors.
 
 The one packet thread is the next limit: at 8,192 clients and 10 Hz input it
@@ -756,11 +765,11 @@ Commands:
 pnet-server serve --key keys/server.key --port 39501 \
   --sessions 8192 --snap-threads 8 --protocol compact \
   --radius 80 --entities 24 --seconds 60 \
-  --report out/server-8192-v6.json
+  --report out/server-8192-final.json
 
 pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
   --clients 8192 --threads 16 --protocol compact \
-  --seconds 20 --rate 10 --report out/load-8192-v6.json
+  --seconds 20 --rate 10 --report out/load-8192-final.json
 ```
 
 Results:
@@ -768,15 +777,15 @@ Results:
 | Metric | Value |
 | --- | ---: |
 | Created / welcomed / synced | 8,192 / 8,192 / 8,192 |
-| Snapshot rate | 18.665 Hz |
-| RTT average / p95 | 59.3 / 96 ms |
+| Snapshot rate | 18.554 Hz |
+| RTT average / p95 | 57.4 / 99 ms |
 | Client errors | 0 |
 | Server send / receive errors | 0 / 0 |
 | Protocol violations | 0 |
-| Snapshot pass maximum | 28 ms |
-| Event-loop maximum lag | 87 ms |
-| Server snapshots sent | 6,400,471 |
-| Server bytes out / in | 2.07 GB / 115.5 MB |
+| Snapshot pass maximum | 34 ms |
+| Event-loop maximum lag | 115 ms |
+| Server snapshots sent | 6,439,868 |
+| Server bytes out / in | 2.09 GB / 115.5 MB |
 
 ### Earlier scaling runs
 
@@ -785,7 +794,7 @@ Results:
 | 64 | 19.2 Hz | 20.8 / 21 ms | early build |
 | 2,000 | 19.1 Hz | 22.4 / 23 ms | early build |
 | 8,000 | 18.7 Hz | 37.2 / 74 ms | before final tuning |
-| **8,192** | **18.67 Hz** | **59.3 / 96 ms** | final run |
+| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | final run |
 | 200 game protocol | 19.1 Hz | 20.8 / 21 ms | game mode |
 
 The RTT floor is the client ping interval plus scheduling; the load process

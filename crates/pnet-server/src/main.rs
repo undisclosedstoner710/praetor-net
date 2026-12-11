@@ -151,7 +151,7 @@ fn run(args: ServeArgs) -> Result<()> {
         radius_m: args.radius,
         max_entities: args.entities.min(pnet_core::proto::MAX_ENTITIES),
         vehicle_radius_m: args.vehicle_radius,
-        max_vehicles: args.vehicles.min(1_000),
+        max_vehicles: args.vehicles.min(pnet_core::game_protocol::MAX_VEHICLES),
         snapshot_threads: args.snap_threads,
         handshake_workers: args.handshake_workers,
         handshakes_per_ip: args.hs_per_ip,

@@ -119,7 +119,8 @@ limit. Every length is bounded before allocation.
 
 The transport's compact shard can hold 8,192 sessions. The full game schema has
 a lower practical player cap because snapshots carry names, models and world
-metadata.
+metadata. `pnet-server` rejects `--protocol game` with more than 2,048 sessions;
+use `--sessions 2048` or lower for a game shard.
 
 ## Adapter responsibilities
 

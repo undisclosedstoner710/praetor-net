@@ -811,7 +811,6 @@ dependencies = [
  "anyhow",
  "bincode",
  "chacha20poly1305",
- "clap",
  "crossbeam-channel",
  "getrandom 0.2.17",
  "hkdf",

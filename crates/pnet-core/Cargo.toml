@@ -24,4 +24,3 @@ rand_core.workspace = true
 x25519-dalek.workspace = true
 praetor.workspace = true
 aegis.workspace = true
-clap.workspace = true

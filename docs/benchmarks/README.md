@@ -4,8 +4,8 @@ These are the raw JSON reports from the final 8,192-client compact run.
 
 | File | Source |
 | --- | --- |
-| [`load-8192-v6.json`](load-8192-v6.json) | `pnet-load` (client side) |
-| [`server-8192-v6.json`](server-8192-v6.json) | `pnet-server` (server side) |
+| [`load-8192-final.json`](load-8192-final.json) | `pnet-load` (client side) |
+| [`server-8192-final.json`](server-8192-final.json) | `pnet-server` (server side) |
 
 ## Run
 
@@ -13,11 +13,11 @@ These are the raw JSON reports from the final 8,192-client compact run.
 pnet-server serve --key keys/server.key --port 39501 \
   --sessions 8192 --snap-threads 8 --protocol compact \
   --radius 80 --entities 24 --seconds 60 \
-  --report out/server-8192-v6.json
+  --report out/server-8192-final.json
 
 pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
   --clients 8192 --threads 16 --protocol compact \
-  --seconds 20 --rate 10 --report out/load-8192-v6.json
+  --seconds 20 --rate 10 --report out/load-8192-final.json
 ```
 
 ## Environment
@@ -30,12 +30,12 @@ pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
 ## Headline
 
 - 8,192 created, welcomed and synced
-- 18.665 snapshots per second per client
-- 59.3 ms average RTT, 96 ms p95
-- 3,058,104 client snapshots, 6,400,471 server snapshots
-- 1,601,368 inputs
+- 18.554 snapshots per second per client
+- 57.4 ms average RTT, 99 ms p95
+- 3,039,889 client snapshots, 6,439,868 server snapshots
+- 1,600,955 inputs
 - 0 client errors, 0 server send/receive errors, 0 protocol violations
-- 28 ms maximum snapshot pass, 87 ms maximum event-loop lag
+- 34 ms maximum snapshot pass, 115 ms maximum event-loop lag
 
 ## Caveats
 

@@ -136,6 +136,11 @@ pub fn keygen(out_dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)
     let secret = out_dir.join("server.key");
     fs::write(&public, &pk)?;
     fs::write(&secret, &sk)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+    }
     Ok((public, secret))
 }
 

@@ -39,19 +39,19 @@ connected:             8,192
 welcomed:              8,192
 synced:                8,192  (100%)
 saw a peer:            8,192
-snapshots received:    3,058,104
-snapshot rate:         18.67 Hz per client
-inputs sent:           1,601,368
-server inputs:         1,601,368  (no loss on loopback)
+snapshots received:    3,039,889
+snapshot rate:         18.55 Hz per client
+inputs sent:           1,600,955
+server inputs:         1,600,955  (no loss on loopback)
 handshakes:            8,192
-RTT average / p95:     59.3 / 96 ms
+RTT average / p95:     57.4 / 99 ms
 client errors:         0
 server send errors:    0
 server receive errors: 0
 protocol violations:   0
-server snapshot pass:  max 28 ms
-event-loop max lag:    87 ms
-server bytes out:      2.07 GB (60 s lifetime, including idle tail)
+server snapshot pass:  max 34 ms
+event-loop max lag:    115 ms
+server bytes out:      2.09 GB (60 s lifetime, including idle tail)
 server bytes in:       115.5 MB
 ```
 
@@ -59,7 +59,7 @@ The 20 s steady phase ran after all clients connected. The server kept sending
 snapshots to now-dead sessions until their 20 s idle timeout, so the lifetime
 byte count includes an idle tail. Per-client receive rate comes from the load
 report, not from the server's lifetime counter. The 60 s lifetime average was
-about 276 Mbit/s, not a steady peak.
+about 278 Mbit/s, not a steady peak.
 
 ### Scaling curve
 
@@ -68,7 +68,7 @@ about 276 Mbit/s, not a steady peak.
 | 64 | 19.2 Hz | 20.8 / 21 ms | — |
 | 2,000 | 19.1 Hz | 22.4 / 23 ms | 97.8 Mbit/s |
 | 8,000 | 18.7 Hz | 37.2 / 74 ms | 386.6 Mbit/s |
-| **8,192** | **18.67 Hz** | **59.3 / 96 ms** | **≈276 Mbit/s lifetime average** |
+| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | **≈278 Mbit/s lifetime average** |
 | 200 (game mode) | 19.1 Hz | 20.8 / 21 ms | — |
 
 The 64/2,000/8,000 rows are earlier builds of the same code; their egress is
@@ -98,7 +98,7 @@ per second  8,192 × 20 × 351             ≈ 57.5 MB/s = 460 Mbit/s
 The measured average was below the 460 Mbit/s theoretical figure because the
 average visible count was below 24. The server's `mbps_out` is a cumulative
 running average, not an instantaneous peak. The final 60 s lifetime average was
-about 276 Mbit/s including the idle tail after the clients stopped.
+about 278 Mbit/s including the idle tail after the clients stopped.
 
 Input at 10 Hz:
 
