@@ -1,0 +1,27 @@
+[package]
+name = "pnet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PRAETOR NET/1 — encrypted raw-UDP transport and sync core for games"
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+crossbeam-channel.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+rand_core.workspace = true
+x25519-dalek.workspace = true
+praetor.workspace = true
+aegis.workspace = true
+clap.workspace = true

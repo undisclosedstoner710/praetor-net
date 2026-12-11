@@ -1,0 +1,1504 @@
+//! High-scale authoritative server loop.
+//!
+//! One packet thread, a worker pool for ML-KEM handshakes and one 20 Hz
+//! snapshot pass. Nodes shard by UDP port or source address (SO_REUSEPORT on
+//! Linux); a single shard carries 8,192 sessions.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use socket2::SockRef;
+
+use crate::client::Protocol;
+use crate::crypto::{self, ServerHandshake};
+use crate::packet::{Header, HDR, MAX_DATAGRAM, TYPE_DATA, TYPE_REL, TYPE_REL_ACK};
+use crate::proto::{self, Input, Welcome};
+use crate::proto8;
+use crate::session::{decode_rel_ack, encode_rel_ack, Session};
+use crate::vehicles::EventOutcome;
+use crate::world::{World, SLOT_COUNT, SLOT_MASK};
+
+pub const DEFAULT_PORT: u16 = 39400;
+pub const SESSION_IDLE_MS: u64 = 20_000;
+pub const PENDING_TTL_MS: u64 = 10_000;
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub port: u16,
+    pub max_sessions: usize,
+    pub tick_hz: u32,
+    pub snapshot_hz: u32,
+    pub protocol: Protocol,
+    pub radius_m: f32,
+    pub max_entities: usize,
+    /// Protocol-8 vehicle interest radius and per-snapshot cap.
+    pub vehicle_radius_m: f32,
+    pub max_vehicles: usize,
+    pub snapshot_threads: usize,
+    pub handshake_workers: usize,
+    pub handshakes_per_ip: u32,
+    pub seconds: u64,
+    pub server_name: String,
+    pub report: Option<PathBuf>,
+    pub quiet: bool,
+    /// Optional registry heartbeat. None keeps a private test server.
+    pub heartbeat: Option<HeartbeatConfig>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1".into(),
+            port: DEFAULT_PORT,
+            max_sessions: SLOT_COUNT,
+            tick_hz: 30,
+            snapshot_hz: 20,
+            protocol: Protocol::Compact,
+            radius_m: 80.0,
+            max_entities: 24,
+            vehicle_radius_m: 450.0,
+            max_vehicles: 48,
+            snapshot_threads: 8,
+            handshake_workers: 8,
+            handshakes_per_ip: 100_000,
+            seconds: 0,
+            server_name: "Praetor Net".into(),
+            report: None,
+            quiet: false,
+            heartbeat: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HeartbeatConfig {
+    pub master_url: String,
+    pub token: String,
+    pub address: String,
+    pub name: String,
+    pub region: String,
+    pub interval_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerReport {
+    pub protocol: String,
+    pub version: String,
+    pub uptime_ms: u64,
+    pub sessions_peak: usize,
+    pub sessions_current: usize,
+    pub handshakes: u64,
+    pub handshake_failures: u64,
+    pub handshake_rate_limited: u64,
+    pub packets_in: u64,
+    pub packets_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub snapshots_sent: u64,
+    pub inputs: u64,
+    pub violations: u64,
+    pub send_errors: u64,
+    pub recv_errors: u64,
+    pub reliable_sent: u64,
+    pub reliable_retransmits: u64,
+    pub world_players: usize,
+    pub tick: u64,
+    pub tick_hz: u32,
+    pub snapshot_hz: u32,
+    pub max_entities: usize,
+    pub radius_m: f32,
+    pub snapshot_pass_last_ms: u64,
+    pub snapshot_pass_max_ms: u64,
+    pub loop_lag_max_ms: u64,
+}
+
+struct Pending {
+    slot: u32,
+    conn: u32,
+    accept: Option<Vec<u8>>,
+    handshake: Option<ServerHandshake>,
+    created_ms: u64,
+    bad_confirms: u8,
+}
+
+struct Job {
+    addr: SocketAddr,
+    slot: u32,
+    conn: u32,
+    init: Vec<u8>,
+}
+
+struct JobResult {
+    addr: SocketAddr,
+    slot: u32,
+    conn: u32,
+    handshake: Option<ServerHandshake>,
+}
+
+#[derive(Default)]
+struct Counters {
+    handshakes: u64,
+    handshake_failures: u64,
+    rate_limited: u64,
+    packets_in: u64,
+    packets_out: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    snapshots_sent: u64,
+    inputs: u64,
+    violations: u64,
+    send_errors: u64,
+    recv_errors: u64,
+    sessions_peak: usize,
+}
+
+pub struct Server {
+    cfg: ServerConfig,
+    players: Arc<AtomicU32>,
+    socket: UdpSocket,
+    slots: Vec<Option<Session>>,
+    free: Vec<u32>,
+    /// Slots owned by a pending handshake. A slot in `slots` is owned by a
+    /// session; a reserved slot must never be handed out twice.
+    reserved: Vec<bool>,
+    salt: u32,
+    world: World,
+    pending: HashMap<SocketAddr, Pending>,
+    recent: HashMap<SocketAddr, (u32, u64)>,
+    jobs: crossbeam_channel::Sender<Job>,
+    results: crossbeam_channel::Receiver<JobResult>,
+    ip_rate: HashMap<IpAddr, (u64, u32)>,
+    counters: Counters,
+    start: Instant,
+    unix_start_ms: u64,
+    world_snapshot: proto8::WorldSnapshot,
+    next_tick_ms: u64,
+    next_snapshot_ms: u64,
+    next_reliable_ms: u64,
+    next_npc_ms: u64,
+    next_sweep_ms: u64,
+    next_house_ms: u64,
+    next_status_ms: u64,
+    snapshot_pass_last_ms: u64,
+    snapshot_pass_max_ms: u64,
+    loop_lag_max_ms: u64,
+}
+
+impl Server {
+    pub fn new(cfg: ServerConfig, server_sk: Vec<u8>) -> Result<Self> {
+        let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)
+            .parse()
+            .context("invalid bind address")?;
+        let socket = UdpSocket::bind(addr)?;
+        let sref = SockRef::from(&socket);
+        let _ = sref.set_recv_buffer_size(16 * 1024 * 1024);
+        let _ = sref.set_send_buffer_size(16 * 1024 * 1024);
+        socket.set_nonblocking(true)?;
+        let local = socket.local_addr()?;
+
+        let (job_tx, job_rx) = crossbeam_channel::bounded(8192);
+        let (result_tx, result_rx) = crossbeam_channel::unbounded();
+        let sk = Arc::new(server_sk);
+        let workers = cfg.handshake_workers.clamp(1, 32);
+        for _ in 0..workers {
+            let job_rx: crossbeam_channel::Receiver<Job> = job_rx.clone();
+            let result_tx: crossbeam_channel::Sender<JobResult> = result_tx.clone();
+            let sk = sk.clone();
+            thread::Builder::new()
+                .name("pnet-handshake".into())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        let handshake = crypto::server_accept(&sk, &job.init, job.conn).ok();
+                        let _ = result_tx.send(JobResult {
+                            addr: job.addr,
+                            slot: job.slot,
+                            conn: job.conn,
+                            handshake,
+                        });
+                    }
+                })?;
+        }
+
+        let now = Instant::now();
+        let unix_start_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let salt = random_salt();
+        let max_sessions = cfg.max_sessions.min(SLOT_COUNT).max(1);
+        let players = Arc::new(AtomicU32::new(0));
+        if let Some(heartbeat) = cfg.heartbeat.clone() {
+            spawn_heartbeat(heartbeat, players.clone(), max_sessions as u32);
+        }
+        let mut free: Vec<u32> = (0..max_sessions as u32).collect();
+        free.reverse();
+        let mut slots: Vec<Option<Session>> = (0..SLOT_COUNT).map(|_| None).collect();
+        slots.truncate(SLOT_COUNT);
+
+        if !cfg.quiet {
+            println!(
+                "pnet-server listening on {local} protocol={:?} sessions={max_sessions} tick={}Hz snap={}Hz",
+                cfg.protocol, cfg.tick_hz, cfg.snapshot_hz
+            );
+        }
+
+        Ok(Self {
+            cfg,
+            players,
+            socket,
+            slots,
+            free,
+            reserved: vec![false; SLOT_COUNT],
+            salt,
+            world: World::new(),
+            pending: HashMap::new(),
+            recent: HashMap::new(),
+            jobs: job_tx,
+            results: result_rx,
+            ip_rate: HashMap::new(),
+            counters: Counters::default(),
+            start: now,
+            unix_start_ms,
+            world_snapshot: proto8::WorldSnapshot {
+                clock_seconds: 12 * 3600,
+                day: 1,
+                weather: 1,
+                revision: 1,
+            },
+            next_tick_ms: 0,
+            next_snapshot_ms: 0,
+            next_reliable_ms: 0,
+            next_npc_ms: 0,
+            next_sweep_ms: 0,
+            next_house_ms: 1000,
+            next_status_ms: 5000,
+            snapshot_pass_last_ms: 0,
+            snapshot_pass_max_ms: 0,
+            loop_lag_max_ms: 0,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub fn run(mut self) -> Result<ServerReport> {
+        let mut buf = vec![0u8; MAX_DATAGRAM + 64];
+        loop {
+            let now = self.now_ms();
+            let mut received = 0usize;
+            // Bounded batch: a greedy drain starves the 20 Hz snapshot pass
+            // when 8,000 clients are sending 10 Hz inputs.
+            for _ in 0..4096 {
+                match self.socket.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        received += 1;
+                        self.counters.packets_in += 1;
+                        self.counters.bytes_in += n as u64;
+                        self.handle(&mut buf[..n], from, now);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::ConnectionReset
+                            || error.kind() == io::ErrorKind::ConnectionAborted =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        self.counters.recv_errors += 1;
+                        break;
+                    }
+                }
+            }
+            self.drain_results(now);
+            if now >= self.next_tick_ms {
+                self.world.tick();
+                self.next_tick_ms = now + (1000 / self.cfg.tick_hz.max(1)) as u64;
+            }
+            if now >= self.next_snapshot_ms {
+                let behind = now.saturating_sub(self.next_snapshot_ms);
+                self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind);
+                self.send_snapshots(now);
+                self.next_snapshot_ms = now + (1000 / self.cfg.snapshot_hz.max(1)) as u64;
+            }
+            if now >= self.next_reliable_ms {
+                self.send_reliable(now);
+                self.next_reliable_ms = now + 50;
+            }
+            if now >= self.next_npc_ms {
+                self.send_npc_snapshots(now);
+                self.next_npc_ms = now + 100;
+            }
+            if now >= self.next_sweep_ms {
+                self.sweep(now);
+                self.next_sweep_ms = now + 1000;
+            }
+            if now >= self.next_house_ms {
+                self.housekeeping(now);
+                self.next_house_ms = now + 1000;
+            }
+            if !self.cfg.quiet && now >= self.next_status_ms {
+                self.print_status(now);
+                self.next_status_ms = now + 5000;
+            }
+            if self.cfg.seconds > 0 && now >= self.cfg.seconds * 1000 {
+                break;
+            }
+            if received == 0 {
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+        let report = self.report();
+        if !self.cfg.quiet {
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        if let Some(path) = &self.cfg.report {
+            std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        }
+        Ok(report)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn report(&self) -> ServerReport {
+        ServerReport {
+            protocol: format!("{:?}", self.cfg.protocol).to_lowercase(),
+            version: crate::VERSION.into(),
+            uptime_ms: self.now_ms(),
+            sessions_peak: self.counters.sessions_peak,
+            sessions_current: self.slots.iter().filter(|s| s.is_some()).count(),
+            handshakes: self.counters.handshakes,
+            handshake_failures: self.counters.handshake_failures,
+            handshake_rate_limited: self.counters.rate_limited,
+            packets_in: self.counters.packets_in,
+            packets_out: self.counters.packets_out,
+            bytes_in: self.counters.bytes_in,
+            bytes_out: self.counters.bytes_out,
+            snapshots_sent: self.counters.snapshots_sent,
+            inputs: self.counters.inputs,
+            violations: self.counters.violations,
+            send_errors: self.counters.send_errors,
+            recv_errors: self.counters.recv_errors,
+            reliable_sent: self
+                .slots
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .map(|s| s.rel_tx.enqueued)
+                .sum(),
+            reliable_retransmits: self
+                .slots
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .map(|s| s.rel_tx.retransmits)
+                .sum(),
+            world_players: self.world.count(),
+            tick: self.world.tick,
+            tick_hz: self.cfg.tick_hz,
+            snapshot_hz: self.cfg.snapshot_hz,
+            max_entities: self.cfg.max_entities,
+            radius_m: self.cfg.radius_m,
+            snapshot_pass_last_ms: self.snapshot_pass_last_ms,
+            snapshot_pass_max_ms: self.snapshot_pass_max_ms,
+            loop_lag_max_ms: self.loop_lag_max_ms,
+        }
+    }
+
+    fn print_status(&self, now: u64) {
+        let status = serde_json::json!({
+            "event": "status",
+            "uptime_ms": now,
+            "sessions": self.slots.iter().filter(|s| s.is_some()).count(),
+            "peak": self.counters.sessions_peak,
+            "handshakes": self.counters.handshakes,
+            "packets_in": self.counters.packets_in,
+            "packets_out": self.counters.packets_out,
+            "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
+            "mbps_out": (self.counters.bytes_out as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
+            "inputs": self.counters.inputs,
+            "snapshots": self.counters.snapshots_sent,
+        });
+        println!("{status}");
+    }
+
+    fn handle(&mut self, data: &mut [u8], addr: SocketAddr, now: u64) {
+        if data.len() >= 6 && &data[..4] == b"PNET" {
+            match data[5] {
+                crypto::HS_INIT => self.on_init(data, addr, now),
+                crypto::HS_CONFIRM => self.on_confirm(data, addr, now),
+                _ => {}
+            }
+            return;
+        }
+        let Some(header) = Header::decode(data) else {
+            return;
+        };
+        if header.conn == 0 || (header.conn & !SLOT_MASK) != self.salt {
+            return;
+        }
+        let slot = (header.conn & SLOT_MASK) as u32;
+        let mut ready: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut announce_identity = false;
+        {
+            let Some(session) = self.slots[slot as usize].as_mut() else {
+                return;
+            };
+            if session.conn != header.conn || session.addr != addr {
+                return;
+            }
+            session.last_seen_ms = now;
+            session.bytes_in += data.len() as u64;
+            let Some((header, plain_len)) = session.rx.open(data) else {
+                return;
+            };
+            session.last_send_ms = now;
+            let ty = header.ty;
+            let body = &data[HDR..HDR + plain_len];
+            match ty {
+                TYPE_DATA => {
+                    if body.is_empty() {
+                        return;
+                    }
+                    match body[0] {
+                        proto::KIND_INPUT => {
+                            if let Some(input) = Input::decode(body) {
+                                if input.seq <= session.last_input_seq {
+                                    return;
+                                }
+                                session.last_input_seq = input.seq;
+                                session.inputs += 1;
+                                self.counters.inputs += 1;
+                                if !self
+                                    .world
+                                    .set_input(session.slot, &session.name, &input, now)
+                                {
+                                    session.violations += 1;
+                                    self.counters.violations += 1;
+                                }
+                            }
+                        }
+                        proto::KIND_PLAYER8 => {
+                            if self.cfg.protocol != Protocol::Game {
+                                return;
+                            }
+                            if let Some(proto8::ClientMessage::Player(player)) =
+                                proto8::decode_client(&body[1..])
+                            {
+                                if player.seq <= session.last_input_seq {
+                                    return;
+                                }
+                                session.last_input_seq = player.seq;
+                                let state = crate::world::PlayerState {
+                                    health: player.health,
+                                    armor: player.armor,
+                                    weapon: player.weapon,
+                                    vehicle_id: player.vehicle_id,
+                                    seat: player.seat,
+                                    character_hash: player.character_hash,
+                                    model: player.model,
+                                };
+                                let input = proto8::input_from_player(&player);
+                                session.inputs += 1;
+                                self.counters.inputs += 1;
+                                // Pass the appearance state with the input. A
+                                // separate set_state followed by set_input would
+                                // reset model/character to the defaults and leave
+                                // every peer waiting for a remote body.
+                                let accepted = self.world.set_input_full(
+                                    session.slot,
+                                    &session.name,
+                                    &input,
+                                    Some(&state),
+                                    now,
+                                );
+                                if accepted {
+                                    if (player.character_hash != 0 || player.model != 0)
+                                        && !session.identity_sent
+                                    {
+                                        session.identity_sent = true;
+                                        announce_identity = true;
+                                    }
+                                } else {
+                                    session.violations += 1;
+                                    self.counters.violations += 1;
+                                }
+                            }
+                        }
+                        proto::KIND_APP8 => {
+                            // Voice and other protocol-8 app messages may arrive
+                            // on the unreliable path, as the game adapter sends them.
+                            ready.push((proto::KIND_APP8, body[1..].to_vec()));
+                        }
+                        proto::KIND_PING => {
+                            if body.len() >= 5 {
+                                let mut pong = Vec::with_capacity(13);
+                                pong.push(proto::KIND_PONG);
+                                pong.extend_from_slice(&body[1..5]);
+                                pong.extend_from_slice(&(self.unix_start_ms + now).to_le_bytes());
+                                if let Ok(n) = session.send_plain(&self.socket, TYPE_DATA, &pong) {
+                                    self.counters.packets_out += 1;
+                                    self.counters.bytes_out += n as u64;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                TYPE_REL => {
+                    if let Ok(frame) = proto::Reliable::decode(body) {
+                        if frame.ack != u32::MAX {
+                            session.rel_tx.ack(frame.ack);
+                        }
+                        ready = session.rel_rx.receive(frame.msg_id, frame.kind, frame.body);
+                        let ack = encode_rel_ack(session.rel_rx.ack());
+                        if let Ok(n) = session.send_plain(&self.socket, TYPE_REL_ACK, &ack) {
+                            self.counters.packets_out += 1;
+                            self.counters.bytes_out += n as u64;
+                        }
+                    }
+                }
+                TYPE_REL_ACK => {
+                    if let Some(ack) = decode_rel_ack(body) {
+                        session.rel_tx.ack(ack);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if announce_identity {
+            self.announce_identity(slot);
+        }
+        for (kind, body) in ready {
+            self.on_reliable(slot, kind, body, now);
+        }
+    }
+
+    fn on_reliable(&mut self, slot: u32, kind: u8, body: Vec<u8>, now: u64) {
+        // Reliable application frames belong to protocol 8. A compact bot must
+        // not be able to inject them (the 8k flood was exactly this path).
+        if self.cfg.protocol != Protocol::Game {
+            return;
+        }
+        match kind {
+            proto::KIND_HELLO8 => self.on_hello(slot, &body, now),
+            proto::KIND_APP8 => self.on_app(slot, &body, now),
+            _ => {}
+        }
+    }
+
+    fn on_hello(&mut self, slot: u32, body: &[u8], now: u64) {
+        let Some(proto8::ClientMessage::Hello {
+            version,
+            name,
+            token: _,
+        }) = proto8::decode_client(&body)
+        else {
+            return;
+        };
+        if version != pnet_core_protocol_version() {
+            return;
+        }
+        {
+            let Some(session) = self.slots[slot as usize].as_mut() else {
+                return;
+            };
+            if session.joined {
+                return;
+            }
+            session.name = crypto::sanitize_name(&name);
+        }
+        // send_welcome marks the session joined only after it builds a Welcome
+        // that fits one reliable frame.
+        self.send_welcome(slot, now);
+    }
+
+    /// Protocol-8 application messages from a joined game client. Chat is
+    /// broadcast, ping is answered, voice is relayed by distance, and vehicle
+    /// and NPC messages go to the authoritative stores.
+    fn on_app(&mut self, slot: u32, body: &[u8], now: u64) {
+        if self.cfg.protocol != Protocol::Game {
+            return;
+        }
+        let Some(message) = proto8::decode_client(body) else {
+            return;
+        };
+        let (player_id, name, joined) = match self.slots.get(slot as usize).and_then(|s| s.as_ref())
+        {
+            Some(session) => (session.player_id, session.name.clone(), session.joined),
+            None => return,
+        };
+        if !joined {
+            return;
+        }
+        let server_ms = self.unix_start_ms + now;
+        match message {
+            proto8::ClientMessage::Event(proto8::ClientEvent::Ping { client_time_ms }) => {
+                let pong = proto8::ServerMessage::Pong {
+                    client_time_ms,
+                    server_time_ms: server_ms,
+                };
+                self.send_reliable_message(slot, &pong);
+            }
+            proto8::ClientMessage::Event(proto8::ClientEvent::Chat { text }) => {
+                let text: String = text
+                    .trim()
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(proto8::MAX_CHAT_LEN)
+                    .collect();
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.broadcast_message(
+                    proto8::ServerMessage::Event(proto8::WorldEvent::Chat {
+                        from: player_id,
+                        name,
+                        text,
+                    }),
+                    now,
+                );
+            }
+            proto8::ClientMessage::Event(event) => {
+                let outcome = self.world.client_event(slot, event, now);
+                self.send_outcome(slot, outcome);
+            }
+            proto8::ClientMessage::Vehicle(input) => {
+                self.world.apply_vehicle_input(slot, &input, now);
+            }
+            proto8::ClientMessage::NpcClaim(claims) => {
+                if claims.is_empty() || claims.len() > 256 {
+                    return;
+                }
+                let replies = self.world.npc_claim(slot, &claims, server_ms);
+                if !replies.is_empty() {
+                    self.send_reliable_message(slot, &proto8::ServerMessage::NpcClaimed(replies));
+                }
+            }
+            proto8::ClientMessage::NpcStates(batch) => {
+                if batch.states.len() <= 512 {
+                    self.world.npc_states(slot, &batch, server_ms);
+                }
+            }
+            proto8::ClientMessage::NpcGone { ids } => {
+                if let Some(event) = self.world.npc_gone(slot, &ids) {
+                    self.broadcast_event(event, now);
+                }
+            }
+            proto8::ClientMessage::VoicePacket { sequence, opus } => {
+                self.relay_voice(slot, player_id, sequence, opus, now);
+            }
+            proto8::ClientMessage::Hello { .. }
+            | proto8::ClientMessage::Player(_)
+            | proto8::ClientMessage::VoicePcm { .. } => {}
+        }
+    }
+
+    fn relay_voice(&mut self, slot: u32, player_id: u64, sequence: u32, opus: Vec<u8>, now: u64) {
+        if opus.is_empty() || opus.len() > proto8::VOICE_MAX_PACKET_BYTES {
+            return;
+        }
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        if now.saturating_sub(session.last_voice_ms) < 15 {
+            return;
+        }
+        session.last_voice_ms = now;
+        let Some(me) = self.world.get(slot) else {
+            return;
+        };
+        let voice = proto8::ServerMessage::VoicePacket {
+            player_id,
+            sequence,
+            opus,
+        };
+        let Ok(bytes) = bincode::serialize(&voice) else {
+            return;
+        };
+        let mut framed = Vec::with_capacity(bytes.len() + 1);
+        framed.push(proto::KIND_APP8);
+        framed.extend_from_slice(&bytes);
+        let targets: Vec<u32> = self
+            .world
+            .active()
+            .iter()
+            .copied()
+            .filter(|other| {
+                if *other == slot {
+                    return false;
+                }
+                let Some(peer) = self.world.get(*other) else {
+                    return false;
+                };
+                let dx = peer.pos[0] - me.pos[0];
+                let dy = peer.pos[1] - me.pos[1];
+                let dz = peer.pos[2] - me.pos[2];
+                dx * dx + dy * dy + dz * dz <= 60.0 * 60.0
+            })
+            .collect();
+        for target_slot in targets {
+            let Some(target) = self.slots[target_slot as usize].as_mut() else {
+                continue;
+            };
+            if !target.joined {
+                continue;
+            }
+            let _ = send_payload(target, &self.socket, &framed);
+        }
+    }
+
+    /// Send every reliable event to every joined client, in order.
+    fn broadcast_message(&mut self, message: proto8::ServerMessage, now: u64) {
+        if self.cfg.protocol != Protocol::Game {
+            return;
+        }
+        let Ok(bytes) = bincode::serialize(&message) else {
+            return;
+        };
+        for session in self.slots.iter_mut().flatten() {
+            if !session.joined {
+                continue;
+            }
+            session
+                .rel_tx
+                .enqueue(proto::KIND_APP8, &bytes, session.rel_rx.ack(), now);
+        }
+    }
+
+    fn broadcast_event(&mut self, event: proto8::WorldEvent, now: u64) {
+        self.broadcast_message(proto8::ServerMessage::Event(event), now);
+    }
+
+    /// Tell every other joined client who just appeared, with the character and
+    /// model the game needs to build the remote body. Welcome carries the peers
+    /// that were already online; this covers the other direction and clients
+    /// whose first Player frame had no appearance yet.
+    fn announce_identity(&mut self, slot: u32) {
+        let Some(view) = self.world.get(slot) else {
+            return;
+        };
+        if view.character_hash == 0 && view.model == 0 {
+            return;
+        }
+        let Some(session) = self
+            .slots
+            .get(slot as usize)
+            .and_then(|session| session.as_ref())
+        else {
+            return;
+        };
+        let player = proto8::PlayerProfile {
+            id: session.player_id,
+            name: session.name.clone(),
+            admin: false,
+            balance: 0,
+            level: 1,
+            xp: 0,
+            character_hash: view.character_hash,
+            model: view.model,
+        };
+        for index in 0..self.slots.len() {
+            if index == slot as usize {
+                continue;
+            }
+            let joined = self.slots[index]
+                .as_ref()
+                .is_some_and(|session| session.joined);
+            if joined {
+                self.send_reliable_message(
+                    index as u32,
+                    &proto8::ServerMessage::Event(proto8::WorldEvent::PlayerJoined {
+                        player: player.clone(),
+                    }),
+                );
+            }
+        }
+    }
+
+    fn send_outcome(&mut self, slot: u32, outcome: EventOutcome) {
+        for event in outcome.reply {
+            self.send_reliable_message(slot, &proto8::ServerMessage::Event(event));
+        }
+        let now = self.now_ms();
+        for event in outcome.broadcast {
+            self.broadcast_event(event, now);
+        }
+    }
+
+    fn send_npc_snapshots(&mut self, now: u64) {
+        // Compact clients do not decode protocol-8 application frames. Do not
+        // spend 10 Hz of bandwidth on 8,000 bot sessions that cannot use them.
+        if self.cfg.protocol != Protocol::Game {
+            return;
+        }
+        let server_ms = self.unix_start_ms + now;
+        for index in 0..self.slots.len() {
+            let joined = self.slots[index]
+                .as_ref()
+                .is_some_and(|session| session.joined);
+            if !joined {
+                continue;
+            }
+            let Some(batch) = self.world.npc_snapshot(index as u32, server_ms) else {
+                continue;
+            };
+            let Ok(bytes) = bincode::serialize(&proto8::ServerMessage::NpcSnapshot(batch)) else {
+                continue;
+            };
+            let mut framed = Vec::with_capacity(bytes.len() + 1);
+            framed.push(proto::KIND_APP8);
+            framed.extend_from_slice(&bytes);
+            let Some(session) = self.slots[index].as_mut() else {
+                continue;
+            };
+            if let Ok(written) = send_payload(session, &self.socket, &framed) {
+                self.counters.packets_out += 1;
+                self.counters.bytes_out += written as u64;
+            }
+        }
+    }
+
+    fn sweep(&mut self, now: u64) {
+        let connected: HashSet<u64> = self
+            .slots
+            .iter()
+            .filter_map(|session| {
+                session
+                    .as_ref()
+                    .filter(|session| session.joined)
+                    .map(|session| session.player_id)
+            })
+            .collect();
+        let events = self.world.sweep_vehicles(now, &connected);
+        for event in events {
+            self.broadcast_event(event, now);
+        }
+        let events = self.world.maintain_npcs(self.unix_start_ms + now);
+        for event in events {
+            self.broadcast_event(event, now);
+        }
+    }
+
+    fn send_reliable_message(&mut self, slot: u32, message: &proto8::ServerMessage) {
+        if self.cfg.protocol != Protocol::Game {
+            return;
+        }
+        let Ok(bytes) = bincode::serialize(message) else {
+            return;
+        };
+        let now = self.now_ms();
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        if !session.joined {
+            return;
+        }
+        session
+            .rel_tx
+            .enqueue(proto::KIND_APP8, &bytes, session.rel_rx.ack(), now);
+        let _ = session.send_due_reliable(&self.socket, now);
+    }
+
+    fn on_init(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
+        if let Some(pending) = self.pending.get(&addr) {
+            if let Some(accept) = &pending.accept {
+                let _ = self.socket.send_to(accept, addr);
+            }
+            return;
+        }
+        if !self.allow_ip(addr.ip(), now) {
+            self.counters.rate_limited += 1;
+            return;
+        }
+        let Some(slot) = self.alloc_slot() else {
+            self.counters.handshake_failures += 1;
+            return;
+        };
+        let conn = self.salt | slot;
+        let job = Job {
+            addr,
+            slot,
+            conn,
+            init: data.to_vec(),
+        };
+        if self.jobs.try_send(job).is_err() {
+            self.release_slot(slot);
+            return;
+        }
+        self.pending.insert(
+            addr,
+            Pending {
+                slot,
+                conn,
+                accept: None,
+                handshake: None,
+                created_ms: now,
+                bad_confirms: 0,
+            },
+        );
+    }
+
+    fn on_confirm(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
+        if !self.pending.contains_key(&addr) {
+            // A retransmitted confirm after the session exists: resend Welcome.
+            if let Some((slot, _)) = self.recent.get(&addr).copied() {
+                let exists = self.slots[slot as usize]
+                    .as_ref()
+                    .map(|s| s.addr == addr)
+                    .unwrap_or(false);
+                if exists {
+                    self.send_welcome(slot, now);
+                }
+            }
+            return;
+        }
+        let (handshake_ready, confirm_ok) = {
+            let pending = self.pending.get(&addr).expect("checked above");
+            (
+                pending.handshake.is_some(),
+                pending
+                    .handshake
+                    .as_ref()
+                    .map(|handshake| handshake.verify_confirm(data))
+                    .unwrap_or(false),
+            )
+        };
+        if !handshake_ready {
+            let pending = self.pending.remove(&addr).expect("checked above");
+            self.release_slot(pending.slot);
+            return;
+        }
+        if !confirm_ok {
+            // Keep the pending handshake for a retried confirm. Deleting it on
+            // one corrupted datagram used to dead-end the client: it retried
+            // the confirm, but the server no longer had the keys.
+            self.counters.handshake_failures += 1;
+            let mut give_up = false;
+            if let Some(pending) = self.pending.get_mut(&addr) {
+                pending.bad_confirms = pending.bad_confirms.saturating_add(1);
+                give_up = pending.bad_confirms >= 3;
+            }
+            if give_up {
+                let pending = self.pending.remove(&addr).expect("still pending");
+                self.release_slot(pending.slot);
+            }
+            return;
+        }
+        let pending = self.pending.remove(&addr).expect("checked above");
+        let handshake = pending.handshake.expect("checked above");
+        let session = Session::new(
+            pending.conn,
+            pending.slot,
+            addr,
+            handshake.name.clone(),
+            handshake.keys(),
+            now,
+        );
+        self.slots[pending.slot as usize] = Some(session);
+        // The session now owns the slot; do not put it back on the free list.
+        self.reserved[pending.slot as usize] = false;
+        self.recent.insert(addr, (pending.slot, now));
+        self.counters.handshakes += 1;
+        let current = self.slots.iter().filter(|s| s.is_some()).count();
+        self.counters.sessions_peak = self.counters.sessions_peak.max(current);
+        if self.cfg.protocol == Protocol::Compact {
+            self.send_welcome(pending.slot, now);
+        }
+    }
+
+    fn drain_results(&mut self, now: u64) {
+        while let Ok(result) = self.results.try_recv() {
+            let Some(pending) = self.pending.get_mut(&result.addr) else {
+                // The handshake timed out and the slot may already belong to a
+                // newer pending handshake. Never free a slot from a stale job.
+                continue;
+            };
+            if pending.slot != result.slot || pending.conn != result.conn {
+                continue;
+            }
+            match result.handshake {
+                Some(handshake) => {
+                    let accept = handshake.accept().to_vec();
+                    let _ = self.socket.send_to(&accept, result.addr);
+                    pending.accept = Some(accept);
+                    pending.handshake = Some(handshake);
+                }
+                None => {
+                    self.pending.remove(&result.addr);
+                    self.release_slot(result.slot);
+                    self.counters.handshake_failures += 1;
+                }
+            }
+            let _ = now;
+        }
+    }
+
+    fn send_welcome(&mut self, slot: u32, now: u64) {
+        let protocol = self.cfg.protocol;
+        let player_id = slot as u64 + 1;
+        let tick_hz = self.cfg.tick_hz.min(u16::MAX as u32) as u16;
+        let snap_hz = self.cfg.snapshot_hz.min(u16::MAX as u32) as u16;
+        let server_name = self.cfg.server_name.clone();
+        let mut peers = Vec::new();
+        for (index, other) in self.slots.iter().enumerate() {
+            if index == slot as usize {
+                continue;
+            }
+            let Some(other) = other else {
+                continue;
+            };
+            if !other.joined {
+                continue;
+            }
+            let Some(view) = self.world.get(index as u32) else {
+                continue;
+            };
+            peers.push(proto8::PlayerProfile {
+                id: other.player_id,
+                name: other.name.clone(),
+                admin: false,
+                balance: 0,
+                level: 1,
+                xp: 0,
+                character_hash: view.character_hash,
+                model: view.model,
+            });
+        }
+        let peer_events = peers.clone();
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        if protocol == Protocol::Compact {
+            let welcome = Welcome {
+                player_id,
+                tick_hz,
+                snapshot_hz: snap_hz,
+                server_name,
+            };
+            session.rel_tx.enqueue(
+                proto::KIND_WELCOME,
+                &welcome.encode(),
+                session.rel_rx.ack(),
+                now,
+            );
+        } else {
+            let body = proto8::welcome_with_peers(
+                player_id,
+                tick_hz,
+                snap_hz,
+                &server_name,
+                peers,
+                self.world_snapshot,
+            );
+            if body.len() > crate::session::MAX_RELIABLE_BODY {
+                self.counters.send_errors += 1;
+                return;
+            }
+            session
+                .rel_tx
+                .enqueue(proto::KIND_WELCOME8, &body, session.rel_rx.ack(), now);
+        }
+        session.joined = true;
+        session.last_welcome_ms = now;
+        if let Ok(_) = session.send_due_reliable(&self.socket, now) {}
+        if protocol == Protocol::Game {
+            for player in peer_events {
+                self.send_reliable_message(
+                    slot,
+                    &proto8::ServerMessage::Event(proto8::WorldEvent::PlayerJoined { player }),
+                );
+            }
+        }
+    }
+
+    fn send_snapshots(&mut self, now: u64) {
+        let pass_start = Instant::now();
+        let server_ms = self.unix_start_ms + now;
+        self.world.rebuild_grid();
+        let frame = self.world.frame(now);
+        let threads = self.cfg.snapshot_threads.clamp(1, 32);
+        let chunk_size = self.slots.len().div_ceil(threads);
+        let sock = &self.socket;
+        let cfg = &self.cfg;
+        let frame_ref = &frame;
+        let world_snapshot = self.world_snapshot;
+        let (sent, bytes, errors) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for (index, slice) in self.slots.chunks_mut(chunk_size).enumerate() {
+                handles.push(scope.spawn(move || {
+                    send_chunk(
+                        sock,
+                        cfg,
+                        frame_ref,
+                        slice,
+                        index * chunk_size,
+                        now,
+                        server_ms,
+                        world_snapshot,
+                    )
+                }));
+            }
+            let mut sent = 0u64;
+            let mut bytes = 0u64;
+            let mut errors = 0u64;
+            for handle in handles {
+                let (chunk_sent, chunk_bytes, chunk_errors) =
+                    handle.join().expect("sender panicked");
+                sent += chunk_sent;
+                bytes += chunk_bytes;
+                errors += chunk_errors;
+            }
+            (sent, bytes, errors)
+        });
+        self.counters.packets_out += sent;
+        self.counters.bytes_out += bytes;
+        self.counters.snapshots_sent += sent;
+        self.counters.send_errors += errors;
+        let elapsed = pass_start.elapsed().as_millis() as u64;
+        self.snapshot_pass_last_ms = elapsed;
+        self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(elapsed);
+    }
+
+    fn send_reliable(&mut self, now: u64) {
+        let mut sent = 0u64;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.rel_tx.pending() == 0 {
+                continue;
+            }
+            if let Ok(bytes) = slot.send_due_reliable(&self.socket, now) {
+                if bytes > 0 {
+                    sent += 1;
+                    self.counters.packets_out += 1;
+                    self.counters.bytes_out += bytes as u64;
+                }
+            }
+        }
+        let _ = sent;
+    }
+
+    fn housekeeping(&mut self, now: u64) {
+        let expired: Vec<SocketAddr> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now.saturating_sub(p.created_ms) > PENDING_TTL_MS)
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in expired {
+            if let Some(pending) = self.pending.remove(&addr) {
+                self.release_slot(pending.slot);
+            }
+        }
+        let mut stale_slots = Vec::new();
+        for slot in 0..self.slots.len() {
+            let stale = self.slots[slot]
+                .as_ref()
+                .map(|s| now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS)
+                .unwrap_or(false);
+            if stale {
+                if let Some(session) = self.slots[slot].take() {
+                    stale_slots.push(session.slot);
+                    self.push_free(session.slot);
+                }
+            }
+        }
+        if !stale_slots.is_empty() {
+            // One pass over the surviving players, not one per timed-out
+            // session: a mass disconnect must not make housekeeping O(n²).
+            let leaving = self
+                .world
+                .leave_many(&stale_slots, now, self.unix_start_ms + now);
+            for event in leaving {
+                self.broadcast_event(event, now);
+            }
+        }
+        self.recent
+            .retain(|_, (_, created)| now.saturating_sub(*created) <= PENDING_TTL_MS);
+        let joined = self
+            .slots
+            .iter()
+            .filter(|session| session.as_ref().is_some_and(|session| session.joined))
+            .count();
+        self.players.store(joined as u32, Ordering::Relaxed);
+        let cutoff = now.saturating_sub(2000);
+        self.ip_rate.retain(|_, (start, _)| *start >= cutoff);
+        if self.ip_rate.len() > 65_536 {
+            self.ip_rate.clear();
+        }
+    }
+
+    fn allow_ip(&mut self, ip: IpAddr, now: u64) -> bool {
+        if self.cfg.handshakes_per_ip == 0 {
+            return true;
+        }
+        let entry = self.ip_rate.entry(ip).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= 1000 {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= self.cfg.handshakes_per_ip
+    }
+
+    fn alloc_slot(&mut self) -> Option<u32> {
+        while let Some(slot) = self.free.pop() {
+            let index = slot as usize;
+            if index >= self.slots.len() {
+                continue;
+            }
+            if self.slots[index].is_none() && !self.reserved[index] {
+                self.reserved[index] = true;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Release a slot owned by a pending handshake. It is an error to call
+    /// this for a slot that a session owns: the session keeps the slot.
+    fn release_slot(&mut self, slot: u32) {
+        let index = slot as usize;
+        if index >= self.slots.len() || !self.reserved[index] {
+            return;
+        }
+        self.reserved[index] = false;
+        self.push_free(slot);
+    }
+
+    fn push_free(&mut self, slot: u32) {
+        let index = slot as usize;
+        if index < self.slots.len() && self.slots[index].is_none() && !self.reserved[index] {
+            self.free.push(slot);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_chunk(
+    sock: &UdpSocket,
+    cfg: &ServerConfig,
+    frame: &crate::world::Frame,
+    sessions: &mut [Option<Session>],
+    base: usize,
+    now: u64,
+    server_ms: u64,
+    world_snapshot: proto8::WorldSnapshot,
+) -> (u64, u64, u64) {
+    let mut plain = Vec::with_capacity(1024);
+    let mut sent = 0u64;
+    let mut bytes = 0u64;
+    let mut errors = 0u64;
+    for (offset, slot) in sessions.iter_mut().enumerate() {
+        let Some(session) = slot.as_mut() else {
+            continue;
+        };
+        if !session.confirmed || !session.joined {
+            continue;
+        }
+        let slot = (base + offset) as u32;
+        let result = match cfg.protocol {
+            Protocol::Compact => {
+                if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, &mut plain) {
+                    continue;
+                }
+                session.send_plain(sock, TYPE_DATA, &plain)
+            }
+            Protocol::Game => {
+                let Some(me) = frame.get(slot) else {
+                    continue;
+                };
+                let nearby = frame.nearby(slot, cfg.radius_m, cfg.max_entities);
+                let vehicles = frame.nearby_vehicles(
+                    proto8::to_game_position(me.pos),
+                    cfg.radius_m,
+                    cfg.max_entities,
+                    me.vehicle_id,
+                );
+                let body = proto8::snapshot(
+                    frame.tick,
+                    server_ms,
+                    now,
+                    world_snapshot,
+                    me,
+                    &nearby,
+                    &vehicles,
+                );
+                plain.clear();
+                plain.push(proto::KIND_SNAPSHOT8);
+                plain.extend_from_slice(&body);
+                let body = std::mem::take(&mut plain);
+                let result = send_payload(session, sock, &body);
+                plain = body;
+                result
+            }
+        };
+        match result {
+            Ok(n) => {
+                session.snapshots_sent += 1;
+                sent += 1;
+                bytes += n as u64;
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    (sent, bytes, errors)
+}
+
+/// Send one application message, splitting it into unreliable fragments when
+/// it does not fit a datagram. Returns the bytes written.
+fn send_payload(session: &mut Session, sock: &UdpSocket, framed: &[u8]) -> io::Result<usize> {
+    use crate::packet::MAX_PLAIN;
+    if framed.len() <= MAX_PLAIN {
+        return session.send_plain(sock, TYPE_DATA, framed);
+    }
+    let chunk = MAX_PLAIN - proto::FRAG_HDR;
+    let count = framed.len().div_ceil(chunk);
+    if count > proto::MAX_FRAGMENTS as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message too large",
+        ));
+    }
+    let msg_id = session.frag_msg;
+    session.frag_msg = session.frag_msg.wrapping_add(1);
+    let mut total = 0usize;
+    let mut packet = Vec::with_capacity(MAX_PLAIN);
+    for index in 0..count {
+        let from = index * chunk;
+        let to = (from + chunk).min(framed.len());
+        proto::encode_frag(
+            msg_id,
+            index as u16,
+            count as u16,
+            framed.len() as u32,
+            &framed[from..to],
+            &mut packet,
+        );
+        total += session.send_plain(sock, TYPE_DATA, &packet)?;
+    }
+    Ok(total)
+}
+
+fn pnet_core_protocol_version() -> u16 {
+    crate::PROTOCOL8_VERSION
+}
+
+/// Publish this server to the master registry. Failures are logged, never
+/// fatal: a master outage must not stop the game server.
+fn spawn_heartbeat(heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_players: u32) {
+    thread::spawn(move || {
+        let interval = Duration::from_secs(heartbeat.interval_secs.max(10));
+        let mut last_ok: Option<bool> = None;
+        loop {
+            let count = players.load(Ordering::Relaxed);
+            let result = heartbeat_once(&heartbeat, count, max_players);
+            match (&result, last_ok) {
+                (Ok(()), Some(true)) => {}
+                (Ok(()), _) => eprintln!(
+                    "pnet heartbeat accepted for {} ({count} players)",
+                    heartbeat.address
+                ),
+                (Err(_error), Some(false)) => {}
+                (Err(error), _) => eprintln!("pnet heartbeat failed: {error:#}"),
+            }
+            last_ok = Some(result.is_ok());
+            thread::sleep(interval);
+        }
+    });
+}
+
+fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -> Result<()> {
+    let url = heartbeat.master_url.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("master URL must start with http:// (got {url})"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        bail!("master URL has no host");
+    }
+    let endpoint = format!("{path}/v1/servers/heartbeat");
+    let address = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let body = serde_json::json!({
+        "name": heartbeat.name,
+        "address": heartbeat.address,
+        "region": heartbeat.region,
+        "version": env!("CARGO_PKG_VERSION"),
+        "players": players,
+        "maxPlayers": max_players,
+    })
+    .to_string();
+    let mut stream = TcpStream::connect_timeout(
+        &address.parse().context("bad master address")?,
+        Duration::from_secs(5),
+    )?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let request = format!(
+        "POST {endpoint} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+        token = heartbeat.token,
+        length = body.len(),
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") {
+        let detail = response.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+        bail!(
+            "master returned {status}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn random_salt() -> u32 {
+    loop {
+        let mut bytes = [0u8; 4];
+        getrandom::getrandom(&mut bytes).expect("rng");
+        let salt = u32::from_le_bytes(bytes) & !SLOT_MASK;
+        if salt != 0 {
+            return salt;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_are_bounded() {
+        let cfg = ServerConfig::default();
+        assert!(cfg.max_sessions <= SLOT_COUNT);
+        assert!(cfg.max_entities <= proto::MAX_ENTITIES);
+    }
+
+    #[test]
+    fn salt_keeps_slot_bits_clear() {
+        for _ in 0..32 {
+            let salt = random_salt();
+            assert_eq!(salt & SLOT_MASK, 0);
+            assert_ne!(salt, 0);
+        }
+    }
+}

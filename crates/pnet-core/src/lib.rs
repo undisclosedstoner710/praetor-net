@@ -1,0 +1,24 @@
+//! PRAETOR NET/1 — an encrypted, datagram-native game networking stack.
+//!
+//! pnet provides a raw UDP transport, a hybrid post-quantum handshake, a
+//! reliable control channel, an authoritative world and a parallel snapshot
+//! pipeline. The optional `game_protocol` module defines a versioned
+//! open-world game schema that a game adapter can use.
+//!
+//! The stack is standalone: it does not contain a game client, launcher, mod
+//! or game server.
+
+pub mod client;
+pub mod crypto;
+pub mod game_protocol;
+pub mod npcs;
+pub mod packet;
+pub mod proto;
+pub mod proto8;
+pub mod server;
+pub mod session;
+pub mod vehicles;
+pub mod world;
+
+pub const VERSION: &str = "PRAETOR-NET/1";
+pub const PROTOCOL8_VERSION: u16 = 8;

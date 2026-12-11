@@ -1,0 +1,20 @@
+{
+  "protocol": "compact",
+  "version": "PRAETOR-NET/1",
+  "clients_requested": 8192,
+  "clients_created": 8192,
+  "connected": 8192,
+  "welcomed": 8192,
+  "synced": 8192,
+  "saw_peers": 8192,
+  "total_snapshots": 3058104,
+  "total_inputs": 1601368,
+  "rtt_avg_ms": 59.3480224609375,
+  "rtt_p95_ms": 96,
+  "snapshot_hz": 18.665185546875,
+  "errors": 0,
+  "threads": 16,
+  "seconds": 20,
+  "rate_hz": 10,
+  "sync_radius_m": 3.0
+}
