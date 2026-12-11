@@ -847,6 +847,13 @@ impl Server {
         if self.cfg.protocol != Protocol::Game {
             return;
         }
+        // Every empty batch is still a serialized, encrypted datagram per
+        // client. At 8,000 bots and 10 Hz that was 80,000 empty packets/s on
+        // the main loop, competing with the real snapshot pass. If nobody has
+        // claimed an NPC, do not send an empty population hint at all.
+        if self.world.npcs.count() == 0 {
+            return;
+        }
         let server_ms = self.unix_start_ms + now;
         for index in 0..self.slots.len() {
             let joined = self.slots[index]
@@ -858,6 +865,9 @@ impl Server {
             let Some(batch) = self.world.npc_snapshot(index as u32, server_ms) else {
                 continue;
             };
+            if batch.npcs.is_empty() {
+                continue;
+            }
             let Ok(bytes) = bincode::serialize(&proto8::ServerMessage::NpcSnapshot(batch)) else {
                 continue;
             };
@@ -1056,31 +1066,38 @@ impl Server {
         let snap_hz = self.cfg.snapshot_hz.min(u16::MAX as u32) as u16;
         let server_name = self.cfg.server_name.clone();
         let mut peers = Vec::new();
-        for (index, other) in self.slots.iter().enumerate() {
-            if index == slot as usize {
-                continue;
+        // The welcome carries at most 64 peers; snapshots carry the rest.
+        // Stop the scan at the same cap. Scanning every slot for every join is
+        // quadratic, and welcome is sent from the main packet loop.
+        if protocol != Protocol::Compact {
+            for (index, other) in self.slots.iter().enumerate() {
+                if index == slot as usize {
+                    continue;
+                }
+                if peers.len() >= proto8::MAX_WELCOME_PEERS {
+                    break;
+                }
+                let Some(other) = other else {
+                    continue;
+                };
+                if !other.joined {
+                    continue;
+                }
+                let Some(view) = self.world.get(index as u32) else {
+                    continue;
+                };
+                peers.push(proto8::PlayerProfile {
+                    id: other.player_id,
+                    name: other.name.clone(),
+                    admin: false,
+                    balance: 0,
+                    level: 1,
+                    xp: 0,
+                    character_hash: view.character_hash,
+                    model: view.model,
+                });
             }
-            let Some(other) = other else {
-                continue;
-            };
-            if !other.joined {
-                continue;
-            }
-            let Some(view) = self.world.get(index as u32) else {
-                continue;
-            };
-            peers.push(proto8::PlayerProfile {
-                id: other.player_id,
-                name: other.name.clone(),
-                admin: false,
-                balance: 0,
-                level: 1,
-                xp: 0,
-                character_hash: view.character_hash,
-                model: view.model,
-            });
         }
-        let peer_events = peers.clone();
         let Some(session) = self.slots[slot as usize].as_mut() else {
             return;
         };
@@ -1117,14 +1134,10 @@ impl Server {
         session.joined = true;
         session.last_welcome_ms = now;
         if let Ok(_) = session.send_due_reliable(&self.socket, now) {}
-        if protocol == Protocol::Game {
-            for player in peer_events {
-                self.send_reliable_message(
-                    slot,
-                    &proto8::ServerMessage::Event(proto8::WorldEvent::PlayerJoined { player }),
-                );
-            }
-        }
+        // A welcome already contains the capped peer list, and snapshots carry
+        // every visible player. Do not send one reliable PlayerJoined per peer:
+        // at large joins that is O(n^2) sends in the main loop, which stalls
+        // snapshots and inputs long enough for the idle sweep to drop the swarm.
     }
 
     fn send_snapshots(&mut self, now: u64) {

@@ -119,7 +119,11 @@ impl Client {
         let socket = UdpSocket::bind(bind)?;
         socket.set_nonblocking(true)?;
         let sref = SockRef::from(&socket);
-        let _ = sref.set_recv_buffer_size(32 * 1024);
+        // Protocol-8 snapshots can be several KB. A 32 KB buffer holds only a
+        // few when the receive loop is briefly behind, and the kernel drops the
+        // rest. Keep enough for a short burst; an 8k load test creates many
+        // sockets, so do not make this unbounded.
+        let _ = sref.set_recv_buffer_size(256 * 1024);
         let _ = sref.set_send_buffer_size(32 * 1024);
         let hs = crypto::client_init(server_pk, name)?;
         let label = crypto::sanitize_name(name);
@@ -236,7 +240,9 @@ impl Client {
 
     fn drain(&mut self, now_ms: u64, events: &mut Vec<ClientEvent>) {
         let mut buf = [0u8; 1600];
-        for _ in 0..8 {
+        // Drain a short burst, not the whole socket: one slow peer must not
+        // delay the next peer by an unbounded amount.
+        for _ in 0..64 {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
                     if from != self.server {

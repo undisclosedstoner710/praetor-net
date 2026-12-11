@@ -14,6 +14,8 @@ use crate::world::PlayerView;
 /// A reliable frame body is at most 900 bytes. Leave 20 bytes for the kind,
 /// message id and ack so a busy server's Welcome still fits one datagram.
 pub const MAX_WELCOME_BODY: usize = 880;
+/// The Welcome peer list is capped; snapshots carry the rest.
+pub const MAX_WELCOME_PEERS: usize = 64;
 
 /// The game protocol uses x/y as the ground plane and z as height. The compact
 /// world uses x/z as the ground plane and y as height. Convert only here.
@@ -57,7 +59,7 @@ pub fn welcome_with_peers(
     // Drop the oldest entries until the whole Welcome fits one reliable frame.
     // Without this, the 100th player joining a busy server makes the Welcome
     // exceed MAX_RELIABLE_BODY and the server can never welcome them.
-    peers.truncate(64);
+    peers.truncate(MAX_WELCOME_PEERS);
     let server_name: String = server_name.chars().take(64).collect();
     loop {
         let bytes = bincode::serialize(&ServerMessage::Welcome {

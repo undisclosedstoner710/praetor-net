@@ -459,6 +459,10 @@ impl NpcRegistry {
         events
     }
 
+    pub fn count(&self) -> usize {
+        self.npcs.len()
+    }
+
     pub fn snapshot_for(&self, player: u64, position: Vec3, at_ms: u64) -> NpcSnapshotBatch {
         let r2 = NPC_INTEREST * NPC_INTEREST;
         let mut near: Vec<(&Npc, f32)> = self
