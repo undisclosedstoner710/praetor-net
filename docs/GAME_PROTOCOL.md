@@ -39,9 +39,10 @@ client                              server
 
 ### Hello
 
-The client sends its protocol version, name and optional join token on the
-reliable channel after the handshake. A server can reject the client with a
-reliable `Kick`.
+The client sends its protocol version and name on the reliable channel after
+the handshake. The join token is carried in the handshake init, not in Hello;
+the handshake token is the admission decision. A server can reject the client
+with a reliable `Kick`.
 
 ### Welcome
 

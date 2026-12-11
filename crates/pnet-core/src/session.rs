@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
+use crate::flow::FlowControl;
 use crate::packet::{RxKey, TxKey, TYPE_REL};
 use crate::proto::{self, Reliable};
 
@@ -39,6 +40,7 @@ pub struct Session {
     pub bytes_out: u64,
     pub violations: u64,
     pub last_voice_ms: u64,
+    pub flow: FlowControl,
 }
 
 impl Session {
@@ -50,6 +52,7 @@ impl Session {
         name: String,
         keys: crate::crypto::SessionKeys,
         now_ms: u64,
+        snapshot_hz: u32,
     ) -> Self {
         use crate::packet::{DIR_C2S, DIR_S2C};
         Self {
@@ -78,12 +81,20 @@ impl Session {
             bytes_out: 0,
             violations: 0,
             last_voice_ms: 0,
+            flow: FlowControl::new(snapshot_hz, now_ms),
         }
     }
 }
 
 impl Session {
-    pub fn send_plain(&mut self, socket: &UdpSocket, ty: u8, plain: &[u8]) -> io::Result<usize> {
+    pub fn send_plain(
+        &mut self,
+        socket: &UdpSocket,
+        ty: u8,
+        plain: &[u8],
+        now_ms: u64,
+    ) -> io::Result<usize> {
+        let seq = self.tx.next_seq();
         let (ack, bits) = self.rx.ack();
         let packet = self
             .tx
@@ -91,6 +102,7 @@ impl Session {
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
         let n = socket.send_to(packet, self.addr)?;
         self.bytes_out += n as u64;
+        self.flow.on_sent(seq, n, now_ms);
         Ok(n)
     }
 
@@ -102,7 +114,7 @@ impl Session {
             let Some(frame) = self.rel_tx.frame(id).map(|f| f.to_vec()) else {
                 continue;
             };
-            total += self.send_plain(socket, TYPE_REL, &frame)?;
+            total += self.send_plain(socket, TYPE_REL, &frame, now_ms)?;
         }
         Ok(total)
     }

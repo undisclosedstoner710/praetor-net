@@ -156,7 +156,13 @@ impl RxKey {
     }
 
     pub fn ack(&self) -> (u32, u32) {
-        (self.highest, self.bits)
+        if !self.started {
+            // No packet has been received yet. MAX means "no ACK" and stops
+            // the server from treating a fresh session as having acked seq 0.
+            (u32::MAX, 0)
+        } else {
+            (self.highest, self.bits)
+        }
     }
 
     fn candidate(&self, seq: u32) -> bool {

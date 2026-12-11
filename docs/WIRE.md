@@ -8,27 +8,31 @@ SHA3-256, `HMAC` is HMAC-SHA256 and `HKDF` is HKDF-SHA256 (RFC 5869).
 The client pins a 1,216-byte X-Wing public key (`server.pub`). The secret is
 2,432 bytes (`server.key`).
 
-### 1.1 Init (client → server, 1,176 + name bytes)
+### 1.1 Init (client → server, 1,179 + name + token bytes)
 
 ```text
 0     4    magic "PNET"
-4     1    version 1
+4     1    version 2
 5     1    type 1
 6     2    reserved 0
 8     16   client nonce
 24    32   client ephemeral X25519 public key
 56    1120 X-Wing ciphertext (ML-KEM-768 ct || X25519 ct)
-1176  n    UTF-8 name, 1..32 bytes
+1176  1    UTF-8 name length, 1..32
+1177  n    UTF-8 name
+1177+n 2   join token length, 0..118
+1179+n t   join token bytes
 ```
 
-Name length is implied by the datagram length. The packet fits an IPv6
-minimum-MTU path: 1,176 + 32 = 1,208 bytes plus IP/UDP headers.
+The largest init is 1,329 bytes, so it fits a normal 1,500-byte IPv4 path. It
+is larger than the IPv6 minimum MTU; keep handshake packets on a path that
+can carry 1,350 bytes.
 
 ### 1.2 Accept (server → client, 92 bytes)
 
 ```text
 0     4    magic "PNET"
-4     1    version 1
+4     1    version 2
 5     1    type 2
 6     2    reserved 0
 8     4    connection id (random salt | slot)
@@ -41,13 +45,46 @@ minimum-MTU path: 1,176 + 32 = 1,208 bytes plus IP/UDP headers.
 
 ```text
 0     4    magic "PNET"
-4     1    version 1
+4     1    version 2
 5     1    type 3
 6     2    reserved 0
 8     32   client confirmation HMAC
 ```
 
-### 1.4 Key schedule
+### 1.4 Reject (server → client, 8 bytes)
+
+```text
+0     4    magic "PNET"
+4     1    version 2
+5     1    type 4
+6     1    reserved 0
+7     1    reason: 1 bad token, 2 expired, 3 name mismatch
+```
+
+The reject does not authenticate the server. A client must not treat it as a
+session failure unless it is waiting for an accept.
+
+### 1.5 Join token
+
+The token is a URL-safe base64 string in configuration, and raw bytes on the
+wire. The signed body is:
+
+```text
+0     4    magic "PJNT"
+4     1    version 1
+5     8    issued at, Unix seconds
+13    8    expires at, Unix seconds
+21    1    subject length, 0..32
+22    n    UTF-8 subject, empty for any name
+22+n  64   Ed25519 signature over bytes 0..22+n
+```
+
+The issuer signs with `join.key` and the shard verifies with `join.pub`. A
+token with a subject must match the init name. A token with no subject is a
+bearer token for any name. Tokens are not one-use: a copied token works until
+it expires.
+
+### 1.6 Key schedule
 
 ```text
 ss1 = X-Wing secret               # ML-KEM-768 to server key + X25519 to its static key
@@ -68,6 +105,8 @@ Properties:
 * **Hybrid:** breaking X25519 or ML-KEM-768 alone does not recover `ss`.
 * **Server authentication:** only the pinned server key can produce `ss1` and a
   valid `confirm_s`.
+* **Join authentication:** when enabled, the shard verifies an Ed25519 token and
+  its expiry before the KEM step. A token with a subject is bound to the name.
 * **Forward secrecy:** `ssE` uses one-time keys destroyed after the handshake.
 * **Transcript binding:** every init byte, the connection id, both nonces and
   the server ephemeral key are hashed.

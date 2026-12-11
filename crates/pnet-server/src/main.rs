@@ -1,9 +1,12 @@
 //! `pnet-server` — Praetor Net game server entry point.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use pnet_core::client::Protocol;
 use pnet_core::crypto;
@@ -26,6 +29,21 @@ enum Command {
     Keygen {
         #[arg(long, default_value = "keys")]
         out: PathBuf,
+    },
+    /// Create join.token keys without rotating server.key.
+    JoinKeygen {
+        #[arg(long, default_value = "keys")]
+        out: PathBuf,
+    },
+    /// Issue a signed, expiring join token. Print it to stdout.
+    Token {
+        #[arg(long, default_value = "keys/join.key")]
+        join_key: PathBuf,
+        /// Bind the token to this exact player name. Omit for a bearer token.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 3600)]
+        ttl_seconds: u64,
     },
     Serve(ServeArgs),
 }
@@ -77,9 +95,20 @@ struct ServeArgs {
     /// Master registry base URL, for example http://127.0.0.1:39080.
     #[arg(long)]
     master_url: Option<String>,
+    /// Ed25519 join-token verification key. Required on a public shard.
+    #[arg(long)]
+    join_public_key: Option<PathBuf>,
+    /// Permit a non-loopback bind without a join token. Use only for a
+    /// deliberate open test shard.
+    #[arg(long)]
+    allow_open: bool,
     /// Registry bearer token. Also read from PNET_MASTER_TOKEN.
     #[arg(long, default_value = "")]
     master_token: String,
+    /// Official registry header. Also read from
+    /// LEONIDAMP_MASTER_OFFICIAL_TOKEN. Leave empty for a community shard.
+    #[arg(long, default_value = "")]
+    master_official_token: String,
     /// Public IP and UDP port written to the registry.
     #[arg(long)]
     public_address: Option<String>,
@@ -87,6 +116,13 @@ struct ServeArgs {
     region: String,
     #[arg(long, default_value = "Praetor Net")]
     registry_name: String,
+    /// Version shown in the master list. Defaults to the pnet-server version.
+    #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+    registry_version: String,
+    /// Pinned public key written to the registry. Defaults to server.pub next
+    /// to --key.
+    #[arg(long)]
+    public_key: Option<PathBuf>,
     #[arg(long, default_value_t = 30)]
     master_interval: u64,
 }
@@ -98,6 +134,30 @@ fn main() -> Result<()> {
             let (public, secret) = crypto::keygen(&out)?;
             println!("public: {}", public.display());
             println!("secret: {}", secret.display());
+            println!("join public: {}", out.join("join.pub").display());
+            println!("join secret: {}", out.join("join.key").display());
+            Ok(())
+        }
+        Command::JoinKeygen { out } => {
+            let (public, secret) = crypto::join_keygen(&out)?;
+            println!("join public: {}", public.display());
+            println!("join secret: {}", secret.display());
+            Ok(())
+        }
+        Command::Token {
+            join_key,
+            name,
+            ttl_seconds,
+        } => {
+            let key = crypto::load_join_secret(&join_key)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            println!(
+                "{}",
+                pnet_core::join::issue(&key, name.as_deref(), ttl_seconds, now)?
+            );
             Ok(())
         }
         Command::Serve(args) => run(args),
@@ -129,6 +189,24 @@ fn run(args: ServeArgs) -> Result<()> {
             address
                 .parse::<SocketAddr>()
                 .context("--public-address must be an IP and port")?;
+            let public_key_path = args
+                .public_key
+                .clone()
+                .unwrap_or_else(|| args.key.with_file_name("server.pub"));
+            let public_key = std::fs::read(&public_key_path)
+                .with_context(|| format!("read pinned public key {}", public_key_path.display()))?;
+            if public_key.len() != pnet_core::crypto::SERVER_PK_LEN {
+                bail!(
+                    "pinned public key must be {} bytes, got {}",
+                    pnet_core::crypto::SERVER_PK_LEN,
+                    public_key.len()
+                );
+            }
+            let official_token = if args.master_official_token.trim().is_empty() {
+                std::env::var("LEONIDAMP_MASTER_OFFICIAL_TOKEN").unwrap_or_default()
+            } else {
+                args.master_official_token.clone()
+            };
             Some(HeartbeatConfig {
                 master_url,
                 token,
@@ -136,11 +214,29 @@ fn run(args: ServeArgs) -> Result<()> {
                 name: args.registry_name.clone(),
                 region: args.region.clone(),
                 interval_secs: args.master_interval,
+                official_token: (!official_token.trim().is_empty()).then_some(official_token),
+                version: args.registry_version.clone(),
+                transport: "pnet".into(),
+                public_key: BASE64.encode(public_key),
             })
         }
         None => None,
     };
     let secret = crypto::load_secret(&args.key)?;
+    let join_public_key = match &args.join_public_key {
+        Some(path) => Some(crypto::load_join_public(path)?),
+        None => None,
+    };
+    let loopback_bind = args
+        .bind
+        .parse::<IpAddr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or(false);
+    if !loopback_bind && join_public_key.is_none() && !args.allow_open {
+        bail!(
+            "a non-loopback bind needs --join-public-key PATH; use --allow-open only for a deliberate open test shard"
+        );
+    }
     let cfg = ServerConfig {
         bind: args.bind,
         port: args.port,
@@ -160,6 +256,7 @@ fn run(args: ServeArgs) -> Result<()> {
         report: args.report,
         quiet: args.quiet,
         heartbeat,
+        join_public_key,
     };
     let server = Server::new(cfg, secret)?;
     let report = server.run()?;

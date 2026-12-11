@@ -5,10 +5,12 @@
 //!
 //! ```text
 //! C -> S  PNET init:   magic(4) ver(1) type(1) rsv(2) nonceC(16)
-//!                      ephC X25519 pk(32) X-Wing ct(1120) name(n)
+//!                      ephC X25519 pk(32) X-Wing ct(1120) nameLen(1)
+//!                      name(n) tokenLen(2) joinToken(t)
 //! S -> C  PNET accept: magic(4) ver(1) type(1) rsv(2) conn(4) nonceS(16)
 //!                      ephS X25519 pk(32) confirmS(32)
 //! C -> S  PNET confirm: magic(4) ver(1) type(1) rsv(2) confirmC(32)
+//! S -> C  PNET reject:  magic(4) ver(1) type(4) reason(1) rsv(2)
 //! ```
 //!
 //! `ss1` is the X-Wing secret (ML-KEM-768 to the pinned server key plus
@@ -34,22 +36,38 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::join::{self, TokenError};
+
 pub const SERVER_PK_LEN: usize = xwing::XWING_PK_BYTES; // 1216
 pub const SERVER_SK_LEN: usize = xwing::XWING_SK_BYTES; // 2432
 pub const XWING_CT_LEN: usize = xwing::XWING_CT_BYTES; // 1120
 
 pub const HS_MAGIC: [u8; 4] = *b"PNET";
-pub const HS_VERSION: u8 = 1;
+pub const HS_VERSION: u8 = 2;
 pub const HS_INIT: u8 = 1;
 pub const HS_ACCEPT: u8 = 2;
 pub const HS_CONFIRM: u8 = 3;
+pub const HS_REJECT: u8 = 4;
 
 /// magic + version + type + reserved + nonce + eph pk + KEM ct
 pub const HS_INIT_FIXED: usize = 4 + 1 + 1 + 2 + 16 + 32 + XWING_CT_LEN; // 1176
 /// magic + version + type + reserved + conn + nonce + eph pk + confirm
 pub const HS_ACCEPT_FIXED: usize = 4 + 1 + 1 + 2 + 4 + 16 + 32 + 32; // 92
 pub const HS_CONFIRM_FIXED: usize = 4 + 1 + 1 + 2 + 32; // 40
+/// magic + version + type + reason + reserved
+pub const HS_REJECT_FIXED: usize = 8; // 8
+pub const HS_INIT_META_LEN: usize = 1 + 2;
 pub const MAX_NAME: usize = 32;
+pub const MAX_INIT_LEN: usize = HS_INIT_FIXED + HS_INIT_META_LEN + MAX_NAME + join::TOKEN_MAX_LEN;
+
+pub const REJECT_BAD_TOKEN: u8 = 1;
+pub const REJECT_EXPIRED_TOKEN: u8 = 2;
+pub const REJECT_NAME_MISMATCH: u8 = 3;
+
+pub struct InitMeta<'a> {
+    pub name: &'a str,
+    pub token: &'a [u8],
+}
 
 const LABEL_SS: &[u8] = b"PRAETOR-NET/1";
 const LABEL_SESSION: &[u8] = b"PRAETOR/1/session";
@@ -141,7 +159,24 @@ pub fn keygen(out_dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
     }
+    let _ = join_keygen(out_dir)?;
     Ok((public, secret))
+}
+
+/// Generate only the join-token key pair. This does not rotate `server.key`.
+pub fn join_keygen(out_dir: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    fs::create_dir_all(out_dir)?;
+    let (seed, public) = join::generate_keypair()?;
+    let secret = out_dir.join("join.key");
+    let public_path = out_dir.join("join.pub");
+    fs::write(&secret, seed)?;
+    fs::write(&public_path, public)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok((public_path, secret))
 }
 
 pub fn load_public(path: &Path) -> Result<Vec<u8>> {
@@ -166,6 +201,30 @@ pub fn load_secret(path: &Path) -> Result<Vec<u8>> {
     Ok(sk)
 }
 
+pub fn load_join_public(path: &Path) -> Result<[u8; join::JOIN_PK_LEN]> {
+    let pk = fs::read(path)?;
+    if pk.len() != join::JOIN_PK_LEN {
+        bail!(
+            "join public key must be {} bytes, got {}",
+            join::JOIN_PK_LEN,
+            pk.len()
+        );
+    }
+    Ok(pk.try_into().expect("length checked above"))
+}
+
+pub fn load_join_secret(path: &Path) -> Result<[u8; join::JOIN_SK_LEN]> {
+    let sk = fs::read(path)?;
+    if sk.len() != join::JOIN_SK_LEN {
+        bail!(
+            "join secret key must be {} bytes, got {}",
+            join::JOIN_SK_LEN,
+            sk.len()
+        );
+    }
+    Ok(sk.try_into().expect("length checked above"))
+}
+
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     getrandom::getrandom(&mut out).expect("operating system RNG unavailable");
@@ -173,10 +232,25 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 pub fn client_init(server_pk: &[u8], name: &str) -> Result<ClientHandshake> {
+    client_init_with_token(server_pk, name, None)
+}
+
+pub fn client_init_with_token(
+    server_pk: &[u8],
+    name: &str,
+    token: Option<&str>,
+) -> Result<ClientHandshake> {
     if server_pk.len() != SERVER_PK_LEN {
         bail!("bad pinned server public key");
     }
     let name = sanitize_name(name);
+    let token = match token {
+        Some(token) => join::decode(token)?,
+        None => Vec::new(),
+    };
+    if token.len() > join::TOKEN_MAX_LEN {
+        bail!("join token is too large");
+    }
     let (ct1, ss1) = xwing::encapsulate(server_pk)?;
     if ct1.len() != XWING_CT_LEN {
         bail!("bad KEM ciphertext");
@@ -185,7 +259,7 @@ pub fn client_init(server_pk: &[u8], name: &str) -> Result<ClientHandshake> {
     let eph_pk = PublicKey::from(&eph_secret);
     let nonce_c: [u8; 16] = random();
 
-    let mut init = Vec::with_capacity(HS_INIT_FIXED + name.len());
+    let mut init = Vec::with_capacity(HS_INIT_FIXED + HS_INIT_META_LEN + name.len() + token.len());
     init.extend_from_slice(&HS_MAGIC);
     init.push(HS_VERSION);
     init.push(HS_INIT);
@@ -193,8 +267,11 @@ pub fn client_init(server_pk: &[u8], name: &str) -> Result<ClientHandshake> {
     init.extend_from_slice(&nonce_c);
     init.extend_from_slice(eph_pk.as_bytes());
     init.extend_from_slice(&ct1);
+    init.push(name.len() as u8);
     init.extend_from_slice(name.as_bytes());
-    if init.len() != HS_INIT_FIXED + name.len() {
+    init.extend_from_slice(&(token.len() as u16).to_le_bytes());
+    init.extend_from_slice(&token);
+    if init.len() != HS_INIT_FIXED + HS_INIT_META_LEN + name.len() + token.len() {
         bail!("handshake init length mismatch");
     }
     Ok(ClientHandshake {
@@ -208,16 +285,8 @@ pub fn client_init(server_pk: &[u8], name: &str) -> Result<ClientHandshake> {
 /// Server side of flight 1. This is the expensive ML-KEM step and is meant to
 /// run on the handshake worker pool, not the packet loop.
 pub fn server_accept(server_sk: &[u8], init: &[u8], conn: u32) -> Result<ServerHandshake> {
-    if init.len() < HS_INIT_FIXED || init.len() > HS_INIT_FIXED + MAX_NAME {
-        bail!("bad init length");
-    }
-    if &init[..4] != HS_MAGIC.as_slice() || init[4] != HS_VERSION || init[5] != HS_INIT {
-        bail!("bad init header");
-    }
-    let name_bytes = &init[HS_INIT_FIXED..];
-    let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| anyhow!("name is not UTF-8"))?
-        .to_string();
+    let meta = init_meta(init)?;
+    let name = meta.name.to_string();
     let nonce_c = &init[8..24];
     let eph_c = &init[24..56];
     let ct1 = &init[56..56 + XWING_CT_LEN];
@@ -270,6 +339,73 @@ pub fn server_accept(server_sk: &[u8], init: &[u8], conn: u32) -> Result<ServerH
         keys,
         name: sanitize_name(&name),
     })
+}
+
+/// Parse and validate the init name and optional token fields. It does not run
+/// the expensive KEM step, so the packet loop can reject a bad token first.
+pub fn init_meta(init: &[u8]) -> Result<InitMeta<'_>> {
+    if init.len() < HS_INIT_FIXED + HS_INIT_META_LEN || init.len() > MAX_INIT_LEN {
+        bail!("bad init length");
+    }
+    if &init[..4] != HS_MAGIC.as_slice() || init[4] != HS_VERSION || init[5] != HS_INIT {
+        bail!("bad init header");
+    }
+    let name_len = init[HS_INIT_FIXED] as usize;
+    if name_len == 0 || name_len > MAX_NAME {
+        bail!("bad init name length");
+    }
+    let name_start = HS_INIT_FIXED + 1;
+    let token_len_at = name_start + name_len;
+    if token_len_at + 2 > init.len() {
+        bail!("bad init token length");
+    }
+    let token_len =
+        u16::from_le_bytes(init[token_len_at..token_len_at + 2].try_into().unwrap()) as usize;
+    if token_len > join::TOKEN_MAX_LEN {
+        bail!("bad join token length");
+    }
+    let token_start = token_len_at + 2;
+    if token_start + token_len != init.len() {
+        bail!("bad init token length");
+    }
+    let name = std::str::from_utf8(&init[name_start..token_len_at])
+        .map_err(|_| anyhow!("name is not UTF-8"))?;
+    Ok(InitMeta {
+        name,
+        token: &init[token_start..],
+    })
+}
+
+/// Verify a join token carried by an init. The handshake name is bound when
+/// the token has a subject. The packet loop calls this before allocating a
+/// slot or starting ML-KEM.
+pub fn verify_init_token(
+    init: &[u8],
+    public_key: &[u8; join::JOIN_PK_LEN],
+    now_unix: u64,
+) -> Result<(), u8> {
+    let meta = init_meta(init).map_err(|_| REJECT_BAD_TOKEN)?;
+    if meta.token.is_empty() {
+        return Err(REJECT_BAD_TOKEN);
+    }
+    join::verify(meta.token, public_key, Some(meta.name), now_unix).map_err(
+        |error| match error {
+            TokenError::Expired => REJECT_EXPIRED_TOKEN,
+            TokenError::NameMismatch => REJECT_NAME_MISMATCH,
+            TokenError::Malformed | TokenError::BadSignature => REJECT_BAD_TOKEN,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn reject_packet(reason: u8) -> [u8; HS_REJECT_FIXED] {
+    let mut out = [0u8; HS_REJECT_FIXED];
+    out[..4].copy_from_slice(&HS_MAGIC);
+    out[4] = HS_VERSION;
+    out[5] = HS_REJECT;
+    out[6] = 0;
+    out[7] = reason;
+    out
 }
 
 /// Client side of flight 2. Returns the derived keys, the 40-byte confirm
@@ -397,9 +533,43 @@ mod tests {
     }
 
     #[test]
+    fn join_token_is_checked_before_accept() {
+        let (pk, sk) = xwing::keygen();
+        let (join_seed, join_pk) = join::generate_keypair().unwrap();
+        let now = 1_700_000_000;
+        let token = join::issue(&join_seed, Some("V"), 60, now).unwrap();
+        let client = client_init_with_token(&pk, "V", Some(&token)).unwrap();
+        assert!(verify_init_token(client.init(), &join_pk, now).is_ok());
+        assert_eq!(
+            verify_init_token(client.init(), &join_pk, now + 61),
+            Err(REJECT_EXPIRED_TOKEN)
+        );
+        let wrong_name = client_init_with_token(&pk, "Other", Some(&token)).unwrap();
+        assert_eq!(
+            verify_init_token(wrong_name.init(), &join_pk, now + 1),
+            Err(REJECT_NAME_MISMATCH)
+        );
+        let server = server_accept(&sk, client.init(), 7).unwrap();
+        assert_eq!(server.name, "V");
+    }
+
+    #[test]
+    fn missing_token_is_rejected() {
+        let (pk, _sk) = xwing::keygen();
+        let (_, join_pk) = join::generate_keypair().unwrap();
+        let client = client_init(&pk, "V").unwrap();
+        assert_eq!(
+            verify_init_token(client.init(), &join_pk, 1_700_000_000),
+            Err(REJECT_BAD_TOKEN)
+        );
+    }
+
+    #[test]
     fn init_fits_one_datagram() {
         let (pk, _sk) = xwing::keygen();
-        let client = client_init(&pk, "a-very-long-player-name").unwrap();
-        assert!(client.init().len() < 1200);
+        let (join_seed, _) = join::generate_keypair().unwrap();
+        let token = join::issue(&join_seed, None, 60, 1_700_000_000).unwrap();
+        let client = client_init_with_token(&pk, "a-very-long-player-name", Some(&token)).unwrap();
+        assert!(client.init().len() < 1400);
     }
 }

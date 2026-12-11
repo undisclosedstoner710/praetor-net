@@ -26,6 +26,61 @@ use crate::session::{decode_rel_ack, encode_rel_ack, Session};
 use crate::vehicles::EventOutcome;
 use crate::world::{World, SLOT_COUNT, SLOT_MASK};
 
+#[cfg(windows)]
+mod process_cpu {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    pub fn seconds() -> Option<f64> {
+        unsafe {
+            let mut creation = FileTime { low: 0, high: 0 };
+            let mut exit = FileTime { low: 0, high: 0 };
+            let mut kernel = FileTime { low: 0, high: 0 };
+            let mut user = FileTime { low: 0, high: 0 };
+            if GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == 0
+            {
+                return None;
+            }
+            let kernel = ((kernel.high as u64) << 32) | kernel.low as u64;
+            let user = ((user.high as u64) << 32) | user.low as u64;
+            Some((kernel + user) as f64 / 10_000_000.0)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn process_cpu_seconds() -> Option<f64> {
+    process_cpu::seconds()
+}
+
+#[cfg(not(windows))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
 pub const DEFAULT_PORT: u16 = 39400;
 pub const SESSION_IDLE_MS: u64 = 20_000;
 pub const PENDING_TTL_MS: u64 = 10_000;
@@ -52,6 +107,9 @@ pub struct ServerConfig {
     pub quiet: bool,
     /// Optional registry heartbeat. None keeps a private test server.
     pub heartbeat: Option<HeartbeatConfig>,
+    /// Ed25519 join-token verification key. `None` keeps an open private test
+    /// server; a public shard must set this.
+    pub join_public_key: Option<[u8; crate::join::JOIN_PK_LEN]>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +133,7 @@ impl Default for ServerConfig {
             report: None,
             quiet: false,
             heartbeat: None,
+            join_public_key: None,
         }
     }
 }
@@ -87,6 +146,35 @@ pub struct HeartbeatConfig {
     pub name: String,
     pub region: String,
     pub interval_secs: u64,
+    /// Official registry header. The official shard sends this over loopback;
+    /// community shards leave it empty.
+    pub official_token: Option<String>,
+    /// Registry version string, separate from the pnet crate version.
+    pub version: String,
+    /// Always "pnet" for this binary; kept explicit in the registry response.
+    pub transport: String,
+    /// Base64 of server.pub, so a launcher can pin this shard without a
+    /// hand-copied key file.
+    pub public_key: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ViolationReasons {
+    pub non_finite: u64,
+    pub out_of_bounds: u64,
+    pub invalid_slot: u64,
+    pub impossible_move: u64,
+}
+
+impl ViolationReasons {
+    fn record(&mut self, reason: crate::world::InputRejection) {
+        match reason {
+            crate::world::InputRejection::NonFinite => self.non_finite += 1,
+            crate::world::InputRejection::OutOfBounds => self.out_of_bounds += 1,
+            crate::world::InputRejection::InvalidSlot => self.invalid_slot += 1,
+            crate::world::InputRejection::ImpossibleMove => self.impossible_move += 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,6 +187,7 @@ pub struct ServerReport {
     pub handshakes: u64,
     pub handshake_failures: u64,
     pub handshake_rate_limited: u64,
+    pub join_rejected: u64,
     pub packets_in: u64,
     pub packets_out: u64,
     pub bytes_in: u64,
@@ -106,6 +195,8 @@ pub struct ServerReport {
     pub snapshots_sent: u64,
     pub inputs: u64,
     pub violations: u64,
+    /// Rejected player inputs split by validation reason.
+    pub violation_reasons: ViolationReasons,
     pub send_errors: u64,
     pub recv_errors: u64,
     pub reliable_sent: u64,
@@ -119,6 +210,11 @@ pub struct ServerReport {
     pub snapshot_pass_last_ms: u64,
     pub snapshot_pass_max_ms: u64,
     pub loop_lag_max_ms: u64,
+    pub flow_loss_pct_avg: f64,
+    pub flow_rate_hz_avg: f64,
+    pub flow_cwnd_bytes_avg: f64,
+    pub flow_rtt_ms_avg: f64,
+    pub flow_paced: u64,
 }
 
 struct Pending {
@@ -149,6 +245,7 @@ struct Counters {
     handshakes: u64,
     handshake_failures: u64,
     rate_limited: u64,
+    join_rejected: u64,
     packets_in: u64,
     packets_out: u64,
     bytes_in: u64,
@@ -156,6 +253,7 @@ struct Counters {
     snapshots_sent: u64,
     inputs: u64,
     violations: u64,
+    violation_reasons: ViolationReasons,
     send_errors: u64,
     recv_errors: u64,
     sessions_peak: usize,
@@ -188,6 +286,10 @@ pub struct Server {
     next_sweep_ms: u64,
     next_house_ms: u64,
     next_status_ms: u64,
+    status_last_ms: u64,
+    status_last_tick: u64,
+    status_cpu_secs: Option<f64>,
+    snapshot_lag_last_ms: u64,
     snapshot_pass_last_ms: u64,
     snapshot_pass_max_ms: u64,
     loop_lag_max_ms: u64,
@@ -286,7 +388,11 @@ impl Server {
             next_npc_ms: 0,
             next_sweep_ms: 0,
             next_house_ms: 1000,
-            next_status_ms: 5000,
+            next_status_ms: 1000,
+            status_last_ms: 0,
+            status_last_tick: 0,
+            status_cpu_secs: process_cpu_seconds(),
+            snapshot_lag_last_ms: 0,
             snapshot_pass_last_ms: 0,
             snapshot_pass_max_ms: 0,
             loop_lag_max_ms: 0,
@@ -298,7 +404,9 @@ impl Server {
     }
 
     pub fn run(mut self) -> Result<ServerReport> {
-        let mut buf = vec![0u8; MAX_DATAGRAM + 64];
+        // A token-bearing init is larger than a data record. Keep the receive
+        // buffer at least as large as the largest accepted handshake.
+        let mut buf = vec![0u8; MAX_DATAGRAM.max(crypto::MAX_INIT_LEN) + 64];
         loop {
             let now = self.now_ms();
             let mut received = 0usize;
@@ -332,6 +440,7 @@ impl Server {
             }
             if now >= self.next_snapshot_ms {
                 let behind = now.saturating_sub(self.next_snapshot_ms);
+                self.snapshot_lag_last_ms = behind;
                 self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind);
                 self.send_snapshots(now);
                 self.next_snapshot_ms = now + (1000 / self.cfg.snapshot_hz.max(1)) as u64;
@@ -354,7 +463,7 @@ impl Server {
             }
             if !self.cfg.quiet && now >= self.next_status_ms {
                 self.print_status(now);
-                self.next_status_ms = now + 5000;
+                self.next_status_ms = now + 1000;
             }
             if self.cfg.seconds > 0 && now >= self.cfg.seconds * 1000 {
                 break;
@@ -378,6 +487,7 @@ impl Server {
     }
 
     fn report(&self) -> ServerReport {
+        let flow = self.flow_averages();
         ServerReport {
             protocol: format!("{:?}", self.cfg.protocol).to_lowercase(),
             version: crate::VERSION.into(),
@@ -387,6 +497,7 @@ impl Server {
             handshakes: self.counters.handshakes,
             handshake_failures: self.counters.handshake_failures,
             handshake_rate_limited: self.counters.rate_limited,
+            join_rejected: self.counters.join_rejected,
             packets_in: self.counters.packets_in,
             packets_out: self.counters.packets_out,
             bytes_in: self.counters.bytes_in,
@@ -394,6 +505,7 @@ impl Server {
             snapshots_sent: self.counters.snapshots_sent,
             inputs: self.counters.inputs,
             violations: self.counters.violations,
+            violation_reasons: self.counters.violation_reasons,
             send_errors: self.counters.send_errors,
             recv_errors: self.counters.recv_errors,
             reliable_sent: self
@@ -417,24 +529,84 @@ impl Server {
             snapshot_pass_last_ms: self.snapshot_pass_last_ms,
             snapshot_pass_max_ms: self.snapshot_pass_max_ms,
             loop_lag_max_ms: self.loop_lag_max_ms,
+            flow_loss_pct_avg: flow.0,
+            flow_rate_hz_avg: flow.1,
+            flow_cwnd_bytes_avg: flow.2,
+            flow_rtt_ms_avg: flow.3,
+            flow_paced: flow.4,
         }
     }
 
-    fn print_status(&self, now: u64) {
+    fn flow_averages(&self) -> (f64, f64, f64, f64, u64) {
+        let mut count = 0u64;
+        let mut loss = 0.0;
+        let mut rate = 0.0;
+        let mut cwnd = 0.0;
+        let mut rtt = 0.0;
+        let mut paced = 0u64;
+        for session in self
+            .slots
+            .iter()
+            .filter_map(|session| session.as_ref())
+            .filter(|session| session.joined)
+        {
+            count += 1;
+            loss += session.flow.loss_pct();
+            rate += session.flow.target_hz();
+            cwnd += session.flow.cwnd_bytes();
+            rtt += session.flow.rtt_ms();
+            paced += session.flow.paced();
+        }
+        if count == 0 {
+            return (0.0, 0.0, 0.0, 0.0, 0);
+        }
+        let count = count as f64;
+        (loss / count, rate / count, cwnd / count, rtt / count, paced)
+    }
+
+    fn print_status(&mut self, now: u64) {
+        let elapsed_ms = now.saturating_sub(self.status_last_ms).max(1);
+        let tick_delta = self.world.tick.saturating_sub(self.status_last_tick);
+        let tick_hz_actual = tick_delta as f64 * 1000.0 / elapsed_ms as f64;
+        let flow = self.flow_averages();
+        let cpu_now = process_cpu_seconds();
+        let cpu_pct = match (cpu_now, self.status_cpu_secs) {
+            (Some(current), Some(previous)) if elapsed_ms > 0 => {
+                (current - previous).max(0.0) * 100.0 / (elapsed_ms as f64 / 1000.0)
+            }
+            _ => 0.0,
+        };
         let status = serde_json::json!({
             "event": "status",
             "uptime_ms": now,
             "sessions": self.slots.iter().filter(|s| s.is_some()).count(),
             "peak": self.counters.sessions_peak,
             "handshakes": self.counters.handshakes,
+            "join_rejected": self.counters.join_rejected,
             "packets_in": self.counters.packets_in,
             "packets_out": self.counters.packets_out,
             "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "mbps_out": (self.counters.bytes_out as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "inputs": self.counters.inputs,
             "snapshots": self.counters.snapshots_sent,
+            "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
+            "snapshot_lag_ms": self.snapshot_lag_last_ms,
+            "snapshot_pass_ms": self.snapshot_pass_last_ms,
+            "loop_lag_max_ms": self.loop_lag_max_ms,
+            "tick": self.world.tick,
+            "tick_hz_actual": (tick_hz_actual * 100.0).round() / 100.0,
+            "flow_loss_pct_avg": (flow.0 * 100.0).round() / 100.0,
+            "flow_rate_hz_avg": (flow.1 * 100.0).round() / 100.0,
+            "flow_cwnd_bytes_avg": (flow.2 * 10.0).round() / 10.0,
+            "flow_rtt_ms_avg": (flow.3 * 10.0).round() / 10.0,
+            "flow_paced": flow.4,
         });
         println!("{status}");
+        self.status_last_ms = now;
+        self.status_last_tick = self.world.tick;
+        if cpu_now.is_some() {
+            self.status_cpu_secs = cpu_now;
+        }
     }
 
     fn handle(&mut self, data: &mut [u8], addr: SocketAddr, now: u64) {
@@ -449,6 +621,8 @@ impl Server {
         let Some(header) = Header::decode(data) else {
             return;
         };
+        let peer_ack = header.ack;
+        let peer_ack_bits = header.ack_bits;
         if header.conn == 0 || (header.conn & !SLOT_MASK) != self.salt {
             return;
         }
@@ -468,6 +642,7 @@ impl Server {
                 return;
             };
             session.last_send_ms = now;
+            session.flow.on_feedback(peer_ack, peer_ack_bits, now);
             let ty = header.ty;
             let body = &data[HDR..HDR + plain_len];
             match ty {
@@ -484,12 +659,15 @@ impl Server {
                                 session.last_input_seq = input.seq;
                                 session.inputs += 1;
                                 self.counters.inputs += 1;
-                                if !self
-                                    .world
-                                    .set_input(session.slot, &session.name, &input, now)
-                                {
+                                if let Err(reason) = self.world.set_input_detail(
+                                    session.slot,
+                                    &session.name,
+                                    &input,
+                                    now,
+                                ) {
                                     session.violations += 1;
                                     self.counters.violations += 1;
+                                    self.counters.violation_reasons.record(reason);
                                 }
                             }
                         }
@@ -520,23 +698,27 @@ impl Server {
                                 // separate set_state followed by set_input would
                                 // reset model/character to the defaults and leave
                                 // every peer waiting for a remote body.
-                                let accepted = self.world.set_input_full(
+                                let accepted = self.world.set_input_full_detail(
                                     session.slot,
                                     &session.name,
                                     &input,
                                     Some(&state),
                                     now,
                                 );
-                                if accepted {
-                                    if (player.character_hash != 0 || player.model != 0)
-                                        && !session.identity_sent
-                                    {
-                                        session.identity_sent = true;
-                                        announce_identity = true;
+                                match accepted {
+                                    Ok(()) => {
+                                        if (player.character_hash != 0 || player.model != 0)
+                                            && !session.identity_sent
+                                        {
+                                            session.identity_sent = true;
+                                            announce_identity = true;
+                                        }
                                     }
-                                } else {
-                                    session.violations += 1;
-                                    self.counters.violations += 1;
+                                    Err(reason) => {
+                                        session.violations += 1;
+                                        self.counters.violations += 1;
+                                        self.counters.violation_reasons.record(reason);
+                                    }
                                 }
                             }
                         }
@@ -551,7 +733,9 @@ impl Server {
                                 pong.push(proto::KIND_PONG);
                                 pong.extend_from_slice(&body[1..5]);
                                 pong.extend_from_slice(&(self.unix_start_ms + now).to_le_bytes());
-                                if let Ok(n) = session.send_plain(&self.socket, TYPE_DATA, &pong) {
+                                if let Ok(n) =
+                                    session.send_plain(&self.socket, TYPE_DATA, &pong, now)
+                                {
                                     self.counters.packets_out += 1;
                                     self.counters.bytes_out += n as u64;
                                 }
@@ -567,7 +751,7 @@ impl Server {
                         }
                         ready = session.rel_rx.receive(frame.msg_id, frame.kind, frame.body);
                         let ack = encode_rel_ack(session.rel_rx.ack());
-                        if let Ok(n) = session.send_plain(&self.socket, TYPE_REL_ACK, &ack) {
+                        if let Ok(n) = session.send_plain(&self.socket, TYPE_REL_ACK, &ack, now) {
                             self.counters.packets_out += 1;
                             self.counters.bytes_out += n as u64;
                         }
@@ -759,7 +943,7 @@ impl Server {
             if !target.joined {
                 continue;
             }
-            let _ = send_payload(target, &self.socket, &framed);
+            let _ = send_payload(target, &self.socket, &framed, now);
         }
     }
 
@@ -877,7 +1061,7 @@ impl Server {
             let Some(session) = self.slots[index].as_mut() else {
                 continue;
             };
-            if let Ok(written) = send_payload(session, &self.socket, &framed) {
+            if let Ok(written) = send_payload(session, &self.socket, &framed, now) {
                 self.counters.packets_out += 1;
                 self.counters.bytes_out += written as u64;
             }
@@ -926,15 +1110,28 @@ impl Server {
     }
 
     fn on_init(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
+        // A retried init for an already authenticated pending handshake can
+        // resend its accept without doing the token check again.
         if let Some(pending) = self.pending.get(&addr) {
             if let Some(accept) = &pending.accept {
                 let _ = self.socket.send_to(accept, addr);
             }
             return;
         }
+        // Charge every new attempt to the per-IP budget before the Ed25519
+        // verification, so forged tokens cannot bypass admission control.
         if !self.allow_ip(addr.ip(), now) {
             self.counters.rate_limited += 1;
             return;
+        }
+        if let Some(public_key) = self.cfg.join_public_key {
+            let now_unix = (self.unix_start_ms + now) / 1000;
+            if let Err(reason) = crypto::verify_init_token(data, &public_key, now_unix) {
+                self.counters.join_rejected = self.counters.join_rejected.saturating_add(1);
+                let reject = crypto::reject_packet(reason);
+                let _ = self.socket.send_to(&reject, addr);
+                return;
+            }
         }
         let Some(slot) = self.alloc_slot() else {
             self.counters.handshake_failures += 1;
@@ -1019,6 +1216,7 @@ impl Server {
             handshake.name.clone(),
             handshake.keys(),
             now,
+            self.cfg.snapshot_hz,
         );
         self.slots[pending.slot as usize] = Some(session);
         // The session now owns the slot; do not put it back on the free list.
@@ -1325,12 +1523,20 @@ fn send_chunk(
         let slot = (base + offset) as u32;
         let result = match cfg.protocol {
             Protocol::Compact => {
+                // Gate before building and encrypting. A pacer skip must not
+                // pay the full snapshot cost; that cost is visible in tick.
+                if !session.flow.try_snapshot(now) {
+                    continue;
+                }
                 if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, &mut plain) {
                     continue;
                 }
-                session.send_plain(sock, TYPE_DATA, &plain)
+                session.send_plain(sock, TYPE_DATA, &plain, now)
             }
             Protocol::Game => {
+                if !session.flow.try_snapshot(now) {
+                    continue;
+                }
                 let Some(me) = frame.get(slot) else {
                     continue;
                 };
@@ -1354,7 +1560,7 @@ fn send_chunk(
                 plain.push(proto::KIND_SNAPSHOT8);
                 plain.extend_from_slice(&body);
                 let body = std::mem::take(&mut plain);
-                let result = send_payload(session, sock, &body);
+                let result = send_payload(session, sock, &body, now);
                 plain = body;
                 result
             }
@@ -1373,10 +1579,15 @@ fn send_chunk(
 
 /// Send one application message, splitting it into unreliable fragments when
 /// it does not fit a datagram. Returns the bytes written.
-fn send_payload(session: &mut Session, sock: &UdpSocket, framed: &[u8]) -> io::Result<usize> {
+fn send_payload(
+    session: &mut Session,
+    sock: &UdpSocket,
+    framed: &[u8],
+    now_ms: u64,
+) -> io::Result<usize> {
     use crate::packet::MAX_PLAIN;
     if framed.len() <= MAX_PLAIN {
-        return session.send_plain(sock, TYPE_DATA, framed);
+        return session.send_plain(sock, TYPE_DATA, framed, now_ms);
     }
     let chunk = MAX_PLAIN - proto::FRAG_HDR;
     let count = framed.len().div_ceil(chunk);
@@ -1401,7 +1612,7 @@ fn send_payload(session: &mut Session, sock: &UdpSocket, framed: &[u8]) -> io::R
             &framed[from..to],
             &mut packet,
         );
-        total += session.send_plain(sock, TYPE_DATA, &packet)?;
+        total += session.send_plain(sock, TYPE_DATA, &packet, now_ms)?;
     }
     Ok(total)
 }
@@ -1456,11 +1667,26 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
         "name": heartbeat.name,
         "address": heartbeat.address,
         "region": heartbeat.region,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": heartbeat.version,
         "players": players,
         "maxPlayers": max_players,
+        "transport": heartbeat.transport,
+        "pnetPublicKey": heartbeat.public_key,
     })
     .to_string();
+    let official = heartbeat
+        .official_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            if token.contains(['\r', '\n']) {
+                bail!("official registry token must not contain line breaks");
+            }
+            Ok(format!("X-Leonidamp-Official-Token: {token}\r\n"))
+        })
+        .transpose()?
+        .unwrap_or_default();
     let mut stream = TcpStream::connect_timeout(
         &address.parse().context("bad master address")?,
         Duration::from_secs(5),
@@ -1468,7 +1694,7 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = format!(
-        "POST {endpoint} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+        "POST {endpoint} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n{official}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
         token = heartbeat.token,
         length = body.len(),
     );

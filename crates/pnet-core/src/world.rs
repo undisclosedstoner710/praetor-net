@@ -10,10 +10,10 @@ use std::collections::HashSet;
 use crate::npcs::NpcRegistry;
 use crate::proto::{self, Entity, Input, Snapshot};
 use crate::proto8::{
-    to_game_position, ClientEvent, NpcClaim, NpcClaimReply, NpcSnapshotBatch, NpcStateBatch, Vec3,
-    VehicleInput, VehicleSnapshot, WorldEvent, FLAG_IN_VEHICLE,
+    from_game_position, to_game_position, ClientEvent, NpcClaim, NpcClaimReply, NpcSnapshotBatch,
+    NpcStateBatch, Vec3, VehicleInput, VehicleSnapshot, WorldEvent, FLAG_IN_VEHICLE,
 };
-use crate::vehicles::{EventOutcome, VehicleStore};
+use crate::vehicles::{EventOutcome, VehicleStore, MAX_VEHICLE_ENTRY_DISTANCE};
 
 pub const SLOT_COUNT: usize = 8192;
 pub const SLOT_MASK: u32 = (SLOT_COUNT as u32) - 1;
@@ -24,6 +24,16 @@ pub const MAX_SPEED_MPS: f32 = 300.0;
 /// Sanity bound for map coordinates. The 2 km interest grid clamps its cells,
 /// but the title map is larger; far positions still pass validation.
 pub const MAX_COORD_M: f32 = 100_000.0;
+
+/// Why the world validator rejected a player input. The server reports the
+/// count for each reason so a small violation count can be explained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRejection {
+    NonFinite,
+    OutOfBounds,
+    InvalidSlot,
+    ImpossibleMove,
+}
 
 /// Appearance and seat state carried by protocol 8 but not the compact input.
 #[derive(Clone, Debug)]
@@ -122,10 +132,20 @@ impl World {
         self.players.get_mut(slot as usize).and_then(|p| p.as_mut())
     }
 
-    /// Validate and store one input. Returns false for a non-finite or
-    /// impossible transform, which the caller counts as a violation.
+    /// Validate and store one input. Returns false when the input was rejected.
     pub fn set_input(&mut self, slot: u32, name: &str, input: &Input, now_ms: u64) -> bool {
-        self.set_input_full(slot, name, input, None, now_ms)
+        self.set_input_detail(slot, name, input, now_ms).is_ok()
+    }
+
+    /// Compact-input wrapper that reports the rejection reason.
+    pub fn set_input_detail(
+        &mut self,
+        slot: u32,
+        name: &str,
+        input: &Input,
+        now_ms: u64,
+    ) -> Result<(), InputRejection> {
+        self.set_input_full_detail(slot, name, input, None, now_ms)
     }
 
     /// Store one input plus the optional protocol-8 appearance/seat state.
@@ -137,22 +157,38 @@ impl World {
         state: Option<&PlayerState>,
         now_ms: u64,
     ) -> bool {
+        self.set_input_full_detail(slot, name, input, state, now_ms)
+            .is_ok()
+    }
+
+    pub fn set_input_full_detail(
+        &mut self,
+        slot: u32,
+        name: &str,
+        input: &Input,
+        state: Option<&PlayerState>,
+        now_ms: u64,
+    ) -> Result<(), InputRejection> {
         if !(input.x.is_finite()
             && input.y.is_finite()
             && input.z.is_finite()
             && input.yaw.is_finite())
         {
-            return false;
+            return Err(InputRejection::NonFinite);
         }
         if input.x.abs() > MAX_COORD_M || input.y.abs() > MAX_COORD_M || input.z.abs() > MAX_COORD_M
         {
-            return false;
+            return Err(InputRejection::OutOfBounds);
         }
         let slot_usize = slot as usize;
         if slot_usize >= SLOT_COUNT {
-            return false;
+            return Err(InputRejection::InvalidSlot);
         }
         let extra = state.cloned().unwrap_or_default();
+        let seated_vehicle = self.vehicles.seat_of(slot as u64 + 1);
+        let seated_vehicle_position = seated_vehicle
+            .and_then(|(vehicle_id, _seat)| self.vehicles.get(vehicle_id))
+            .map(|vehicle| from_game_position(vehicle.position));
         if let Some(prev) = self.players[slot_usize].as_mut() {
             let dt = (now_ms.saturating_sub(prev.last_input_ms)).max(1) as f32 / 1000.0;
             let dx = input.x - prev.pos[0];
@@ -160,7 +196,18 @@ impl World {
             let dz = input.z - prev.pos[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             if dist > MAX_SPEED_MPS * dt + 8.0 {
-                return false;
+                // A seated player's position may snap to the server-owned
+                // vehicle. Limit that exception to the vehicle's own position;
+                // it must not become an arbitrary teleport.
+                let vehicle_move = seated_vehicle_position.map_or(false, |p| {
+                    let dx = input.x - p[0];
+                    let dy = input.y - p[1];
+                    let dz = input.z - p[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() <= MAX_VEHICLE_ENTRY_DISTANCE
+                });
+                if !vehicle_move {
+                    return Err(InputRejection::ImpossibleMove);
+                }
             }
             prev.vel = [dx / dt, dy / dt, dz / dt];
             prev.pos = [input.x, input.y, input.z];
@@ -178,7 +225,7 @@ impl World {
             prev.last_input_ms = now_ms;
             // The server owns seating. A stale or forged Player packet must not
             // seat a player in a vehicle the server did not put them in.
-            if let Some((vehicle_id, seat)) = self.vehicles.seat_of(slot as u64 + 1) {
+            if let Some((vehicle_id, seat)) = seated_vehicle {
                 prev.vehicle_id = vehicle_id;
                 prev.seat = seat;
             } else {
@@ -189,7 +236,7 @@ impl World {
                 prev.name.clear();
                 prev.name.push_str(name);
             }
-            return true;
+            return Ok(());
         }
         self.active.push(slot);
         self.players[slot_usize] = Some(PlayerView {
@@ -210,7 +257,7 @@ impl World {
             character_hash: extra.character_hash,
             model: extra.model,
         });
-        true
+        Ok(())
     }
 
     pub fn remove(&mut self, slot: u32) {
@@ -763,6 +810,71 @@ mod tests {
         assert!(world.set_input(0, "a", &input(1, 0.0, 0.0), 1000));
         assert!(!world.set_input(0, "a", &input(2, 500.0, 0.0), 1010));
         assert_eq!(world.get(0).unwrap().pos[0], 0.0);
+    }
+
+    #[test]
+    fn input_rejection_reasons_are_distinct() {
+        let mut world = World::new();
+        let mut nan = input(1, 0.0, 0.0);
+        nan.x = f32::NAN;
+        assert_eq!(
+            world.set_input_detail(0, "a", &nan, 1000),
+            Err(InputRejection::NonFinite)
+        );
+        assert_eq!(
+            world.set_input_detail(0, "a", &input(1, 200_000.0, 0.0), 1000),
+            Err(InputRejection::OutOfBounds)
+        );
+        assert_eq!(
+            world.set_input_detail(SLOT_COUNT as u32, "a", &input(1, 0.0, 0.0), 1000),
+            Err(InputRejection::InvalidSlot)
+        );
+        assert!(world.set_input(0, "a", &input(1, 0.0, 0.0), 1000));
+        assert_eq!(
+            world.set_input_detail(0, "a", &input(2, 500.0, 0.0), 1010),
+            Err(InputRejection::ImpossibleMove)
+        );
+    }
+
+    #[test]
+    fn seated_player_may_snap_to_vehicle() {
+        let mut world = World::new();
+        assert!(world.set_input(0, "a", &input(1, 0.0, 0.0), 1000));
+        let _ = world.vehicles.claim(
+            1,
+            Vec3::default(),
+            7,
+            0xabc,
+            Vec3::new(10.0, 0.0, 7.0),
+            crate::proto8::Quat::IDENTITY,
+            0,
+            1000,
+        );
+        assert!(world.vehicles.seat_of(1).is_some());
+        assert!(world.set_input(0, "a", &input(2, 10.0, 7.0), 1001));
+        assert_eq!(world.get(0).unwrap().pos[0], 10.0);
+        assert_eq!(world.get(0).unwrap().pos[2], 7.0);
+    }
+
+    #[test]
+    fn seated_player_far_from_vehicle_is_rejected() {
+        let mut world = World::new();
+        assert!(world.set_input(0, "a", &input(1, 0.0, 0.0), 1000));
+        let _ = world.vehicles.claim(
+            1,
+            Vec3::default(),
+            7,
+            0xabc,
+            Vec3::new(10.0, 0.0, 0.0),
+            crate::proto8::Quat::IDENTITY,
+            0,
+            1000,
+        );
+        assert!(world.vehicles.seat_of(1).is_some());
+        assert_eq!(
+            world.set_input_detail(0, "a", &input(2, 500.0, 0.0), 1001),
+            Err(InputRejection::ImpossibleMove)
+        );
     }
 
     #[test]

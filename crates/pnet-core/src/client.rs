@@ -2,7 +2,7 @@
 //! same code path, so the 8,000-session test exercises the real handshake,
 //! packet protection, replay checks and snapshot decoder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -62,6 +62,7 @@ pub struct Client {
     pub connected: bool,
     pub welcomed: bool,
     pub failed: bool,
+    pub fail_reason: Option<String>,
     pub snapshots: u64,
     pub snapshots8: u64,
     pub inputs_sent: u64,
@@ -76,6 +77,12 @@ pub struct Client {
     pub bytes_out: u64,
     pub errors: u64,
     pub ready_ms: u64,
+    /// Simulated WAN loss for this test client, in packets per 100,000.
+    pub wan_loss_ppm: u32,
+    /// Simulated downstream jitter, in milliseconds.
+    pub wan_jitter_ms: u32,
+    pub wan_dropped: u64,
+    pub wan_delayed: u64,
 
     tx: Option<TxKey>,
     rx: Option<RxKey>,
@@ -84,6 +91,7 @@ pub struct Client {
     last_init_ms: u64,
     last_confirm_ms: u64,
     bad_accepts: u8,
+    bad_rejects: u8,
     last_ping_ms: u64,
     ping_sent_ms: u64,
     rel_tx: ReliableTx,
@@ -93,6 +101,8 @@ pub struct Client {
     last_tick_ms: u64,
     frag_msg: u32,
     frags: HashMap<u32, FragSet>,
+    wan_rng: u32,
+    wan_delay: VecDeque<(u64, Vec<u8>)>,
 }
 
 struct FragSet {
@@ -111,6 +121,18 @@ impl Client {
         name: &str,
         protocol: Protocol,
     ) -> Result<Self> {
+        Self::new_with_token(server_pk, server, name, protocol, None)
+    }
+
+    /// Join a server that requires a signed join token. Pass `None` for an
+    /// open private test server.
+    pub fn new_with_token(
+        server_pk: &[u8],
+        server: SocketAddr,
+        name: &str,
+        protocol: Protocol,
+        join_token: Option<&str>,
+    ) -> Result<Self> {
         let bind = if server.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -125,7 +147,7 @@ impl Client {
         // sockets, so do not make this unbounded.
         let _ = sref.set_recv_buffer_size(256 * 1024);
         let _ = sref.set_send_buffer_size(32 * 1024);
-        let hs = crypto::client_init(server_pk, name)?;
+        let hs = crypto::client_init_with_token(server_pk, name, join_token)?;
         let label = crypto::sanitize_name(name);
         let mut client = Self {
             socket,
@@ -137,6 +159,7 @@ impl Client {
             connected: false,
             welcomed: false,
             failed: false,
+            fail_reason: None,
             snapshots: 0,
             snapshots8: 0,
             inputs_sent: 0,
@@ -151,6 +174,10 @@ impl Client {
             bytes_out: 0,
             errors: 0,
             ready_ms: 0,
+            wan_loss_ppm: 0,
+            wan_jitter_ms: 0,
+            wan_dropped: 0,
+            wan_delayed: 0,
             tx: None,
             rx: None,
             handshake: Some(hs),
@@ -158,6 +185,7 @@ impl Client {
             last_init_ms: 0,
             last_confirm_ms: 0,
             bad_accepts: 0,
+            bad_rejects: 0,
             last_ping_ms: 0,
             ping_sent_ms: 0,
             rel_tx: ReliableTx::default(),
@@ -167,6 +195,8 @@ impl Client {
             last_tick_ms: 0,
             frag_msg: 1,
             frags: HashMap::new(),
+            wan_rng: 0,
+            wan_delay: VecDeque::new(),
         };
         client.send_init()?;
         Ok(client)
@@ -174,6 +204,35 @@ impl Client {
 
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Enable a deterministic, client-side WAN simulation for load tests.
+    /// Loss applies in both directions; jitter delays received datagrams only.
+    pub fn set_wan(&mut self, loss_pct: f64, jitter_ms: u32) {
+        self.wan_loss_ppm = (loss_pct.clamp(0.0, 100.0) * 1000.0).round() as u32;
+        self.wan_jitter_ms = jitter_ms.min(1_000);
+        self.wan_dropped = 0;
+        self.wan_delayed = 0;
+        self.wan_delay.clear();
+        let mut seed = [0u8; 4];
+        if getrandom::getrandom(&mut seed).is_err() || seed == [0u8; 4] {
+            self.wan_rng = 0x9e37_79b9;
+        } else {
+            self.wan_rng = u32::from_le_bytes(seed);
+        }
+    }
+
+    fn wan_rand(&mut self) -> u32 {
+        let mut x = self.wan_rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.wan_rng = x;
+        x
+    }
+
+    fn wan_drop(&mut self) -> bool {
+        self.wan_loss_ppm > 0 && self.wan_rand() % 100_000 < self.wan_loss_ppm
     }
 
     fn send_init(&mut self) -> Result<()> {
@@ -234,11 +293,22 @@ impl Client {
 
     fn fail(&mut self, message: String, events: &mut Vec<ClientEvent>) {
         self.failed = true;
+        self.fail_reason = Some(message.clone());
         self.errors += 1;
         events.push(ClientEvent::Failed(message));
     }
 
     fn drain(&mut self, now_ms: u64, events: &mut Vec<ClientEvent>) {
+        let mut due = Vec::new();
+        while let Some((due_ms, _)) = self.wan_delay.front() {
+            if *due_ms > now_ms {
+                break;
+            }
+            due.push(self.wan_delay.pop_front().expect("checked front").1);
+        }
+        for mut data in due {
+            self.handle_datagram(&mut data, now_ms, events);
+        }
         let mut buf = [0u8; 1600];
         // Drain a short burst, not the whole socket: one slow peer must not
         // delay the next peer by an unbounded amount.
@@ -249,7 +319,24 @@ impl Client {
                         continue;
                     }
                     self.bytes_in += n as u64;
-                    self.handle_datagram(&mut buf[..n], now_ms, events);
+                    if self.wan_drop() {
+                        self.wan_dropped += 1;
+                        continue;
+                    }
+                    let mut data = buf[..n].to_vec();
+                    if self.wan_jitter_ms > 0 {
+                        let delay = self.wan_rand() % (self.wan_jitter_ms + 1);
+                        if delay == 0 {
+                            self.handle_datagram(&mut data, now_ms, events);
+                        } else if self.wan_delay.len() >= 4096 {
+                            self.wan_dropped += 1;
+                        } else {
+                            self.wan_delayed += 1;
+                            self.wan_delay.push_back((now_ms + delay as u64, data));
+                        }
+                    } else {
+                        self.handle_datagram(&mut data, now_ms, events);
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error)
@@ -265,6 +352,22 @@ impl Client {
 
     fn handle_datagram(&mut self, data: &mut [u8], now_ms: u64, events: &mut Vec<ClientEvent>) {
         if data.len() >= 6 && &data[..4] == b"PNET" {
+            if data[5] == crypto::HS_REJECT {
+                // The reject is not authenticated. Do not let one spoofed
+                // datagram kill a handshake that may still succeed.
+                if data.len() >= crypto::HS_REJECT_FIXED && data[4] == crypto::HS_VERSION {
+                    self.bad_rejects = self.bad_rejects.saturating_add(1);
+                    if self.bad_rejects >= 8 {
+                        let reason = match data[7] {
+                            crypto::REJECT_EXPIRED_TOKEN => "join token expired",
+                            crypto::REJECT_NAME_MISMATCH => "join token is for another name",
+                            _ => "join token rejected",
+                        };
+                        self.fail(reason.to_string(), events);
+                    }
+                }
+                return;
+            }
             if data[5] != crypto::HS_ACCEPT {
                 return;
             }
@@ -279,6 +382,7 @@ impl Client {
                     self.conn = conn;
                     self.connected = true;
                     self.bad_accepts = 0;
+                    self.bad_rejects = 0;
                     self.handshake = None;
                     self.confirm = Some(confirm.clone());
                     self.last_confirm_ms = now_ms;
@@ -512,10 +616,14 @@ impl Client {
     }
 
     fn send_plain(&mut self, ty: u8, plain: &[u8]) -> io::Result<usize> {
+        if self.wan_drop() {
+            self.wan_dropped += 1;
+            return Ok(0);
+        }
         let Some(tx) = self.tx.as_mut() else {
             return Ok(0);
         };
-        let (ack, bits) = self.rx.as_ref().map(|rx| rx.ack()).unwrap_or((0, 0));
+        let (ack, bits) = self.rx.as_ref().map(|rx| rx.ack()).unwrap_or((u32::MAX, 0));
         let packet = tx
             .seal(ty, self.conn, ack, bits, plain)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
@@ -602,8 +710,6 @@ impl Client {
         if !self.welcomed {
             return;
         }
-        self.last_sent_input = Some([input.x, input.y, input.z]);
-        self.inputs_sent += 1;
         let plain = match self.protocol {
             Protocol::Compact => input.encode(),
             Protocol::Game => {
@@ -612,7 +718,15 @@ impl Client {
                 framed
             }
         };
-        let _ = self.send_plain(TYPE_DATA, &plain);
+        // Only record the echo target when the input actually left the client.
+        // Under simulated upstream loss, a dropped sample must not be used to
+        // prove the session is synchronized.
+        if let Ok(n) = self.send_plain(TYPE_DATA, &plain) {
+            if n > 0 {
+                self.last_sent_input = Some([input.x, input.y, input.z]);
+                self.inputs_sent += 1;
+            }
+        }
     }
 
     fn send_ping(&mut self, now_ms: u64) {
@@ -631,10 +745,31 @@ impl Client {
         protocol: Protocol,
         timeout: Duration,
     ) -> Result<Client> {
-        let mut client = Self::new(server_pk, server, name, protocol)?;
+        Self::connect_with_token(server_pk, server, name, protocol, None, timeout)
+    }
+
+    /// Blocking connect for a token-protected shard.
+    pub fn connect_with_token(
+        server_pk: &[u8],
+        server: SocketAddr,
+        name: &str,
+        protocol: Protocol,
+        join_token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Client> {
+        let mut client = Self::new_with_token(server_pk, server, name, protocol, join_token)?;
         let start = std::time::Instant::now();
         let mut events = Vec::new();
         while !client.welcomed {
+            if client.failed {
+                bail!(
+                    "{}",
+                    client
+                        .fail_reason
+                        .clone()
+                        .unwrap_or_else(|| "client failed during handshake".to_string())
+                );
+            }
             if start.elapsed() > timeout {
                 bail!("timed out waiting for Welcome");
             }

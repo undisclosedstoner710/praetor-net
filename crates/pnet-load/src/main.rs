@@ -43,6 +43,15 @@ struct Cli {
     /// Metres allowed between the last sent position and the server echo.
     #[arg(long, default_value_t = 3.0)]
     sync_radius: f32,
+    /// Simulated packet loss in both directions, percent.
+    #[arg(long, default_value_t = 0.0)]
+    loss_pct: f64,
+    /// Simulated downstream jitter, milliseconds.
+    #[arg(long, default_value_t = 0)]
+    jitter_ms: u32,
+    /// Signed join token. Use one with no name binding for a bot swarm.
+    #[arg(long)]
+    join_token: Option<String>,
     #[arg(long)]
     report: Option<PathBuf>,
     #[arg(long)]
@@ -89,6 +98,10 @@ struct LoadReport {
     seconds: u64,
     rate_hz: u64,
     sync_radius_m: f32,
+    sim_loss_pct: f64,
+    sim_jitter_ms: u32,
+    wan_dropped: u64,
+    wan_delayed: u64,
 }
 
 fn main() -> Result<()> {
@@ -114,6 +127,9 @@ fn main() -> Result<()> {
         base,
         rem,
         sync_radius: cli.sync_radius,
+        loss_pct: cli.loss_pct,
+        jitter_ms: cli.jitter_ms,
+        join_token: cli.join_token.clone(),
         quiet: cli.quiet,
     });
 
@@ -140,6 +156,8 @@ fn main() -> Result<()> {
                 "protocol": cli.protocol,
                 "server": cli.server,
                 "seconds": cli.seconds,
+                "loss_pct": cli.loss_pct,
+                "jitter_ms": cli.jitter_ms,
             })
         );
     }
@@ -170,6 +188,8 @@ fn main() -> Result<()> {
         seconds: cli.seconds,
         rate_hz: cli.rate,
         sync_radius_m: cli.sync_radius,
+        sim_loss_pct: cli.loss_pct,
+        sim_jitter_ms: cli.jitter_ms,
         ..Default::default()
     };
     let mut rtts = Vec::new();
@@ -183,6 +203,8 @@ fn main() -> Result<()> {
         report.total_snapshots += result.snapshots;
         report.total_inputs += result.inputs;
         report.errors += result.errors;
+        report.wan_dropped += result.wan_dropped;
+        report.wan_delayed += result.wan_delayed;
         rtts.extend(result.rtts);
     }
     if !rtts.is_empty() {
@@ -224,6 +246,9 @@ struct Config {
     base: usize,
     rem: usize,
     sync_radius: f32,
+    loss_pct: f64,
+    jitter_ms: u32,
+    join_token: Option<String>,
     quiet: bool,
 }
 
@@ -237,6 +262,8 @@ struct ThreadResult {
     snapshots: u64,
     inputs: u64,
     errors: u64,
+    wan_dropped: u64,
+    wan_delayed: u64,
     rtts: Vec<u32>,
 }
 
@@ -253,8 +280,15 @@ fn run_thread(
     for i in 0..count {
         let global = first + i;
         let name = format!("bot-{global}");
-        match Client::new(&cfg.pk, cfg.server, &name, cfg.protocol) {
-            Ok(client) => {
+        match Client::new_with_token(
+            &cfg.pk,
+            cfg.server,
+            &name,
+            cfg.protocol,
+            cfg.join_token.as_deref(),
+        ) {
+            Ok(mut client) => {
+                client.set_wan(cfg.loss_pct, cfg.jitter_ms);
                 let col = (global % 100) as f32;
                 let row = (global / 100) as f32;
                 bots.push(Bot {
@@ -371,6 +405,8 @@ fn run_thread(
         result.snapshots += bot.client.snapshots + bot.client.snapshots8;
         result.inputs += bot.client.inputs_sent;
         result.errors += bot.client.errors;
+        result.wan_dropped += bot.client.wan_dropped;
+        result.wan_delayed += bot.client.wan_delayed;
         if bot.client.connected {
             result.rtts.push(bot.client.rtt_ms);
         }
