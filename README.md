@@ -40,9 +40,12 @@ injected loss and jitter failed the 15 Hz bar at 2.39 Hz delivered (2.83 Hz
 after the join ramp); see
 [Capacity](docs/CAPACITY.md#2000-clients-over-a-real-wan-with-simulated-loss-and-jitter--fails-the-15-hz-bar).
 
-**This repository is the networking stack, not a game.** It contains no game
-client, game-rules server, launcher, mod, map or game content. The optional
-game-protocol schema is a generic wire contract for an adapter that you own.
+**This repository contains the PRAETOR NET/1 networking stack and the reference
+LeonidaMP server integration.** `pnet-core` is engine-agnostic. The
+`pnet-server` crate includes the reference game backend and legacy adapter used
+by the official server. The repository contains no game client, launcher, mod,
+map or game content. The optional game-protocol schema is a generic wire
+contract for an adapter that you own.
 
 ---
 
