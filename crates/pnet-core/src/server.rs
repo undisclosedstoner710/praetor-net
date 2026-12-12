@@ -1,15 +1,19 @@
 //! High-scale authoritative server loop.
 //!
-//! One packet thread, a worker pool for ML-KEM handshakes and one 20 Hz
-//! snapshot pass. Nodes shard by UDP port or source address (SO_REUSEPORT on
-//! Linux); a single shard carries 8,192 sessions.
+//! One packet thread, worker pools for ML-KEM handshakes and join-token
+//! checks, and one 20 Hz snapshot pass. Nodes shard by UDP port or source
+//! address (SO_REUSEPORT on Linux); a single shard carries 8,192 sessions.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+
+use crate::game_backend::{AppFrame, GameBackend};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,10 +23,13 @@ use socket2::SockRef;
 
 use crate::client::Protocol;
 use crate::crypto::{self, ServerHandshake};
-use crate::packet::{Header, HDR, MAX_DATAGRAM, TYPE_DATA, TYPE_REL, TYPE_REL_ACK};
+use crate::packet::{
+    Header, HDR, MAX_DATAGRAM, TYPE_DATA, TYPE_PATH_CHALLENGE, TYPE_PATH_RESPONSE, TYPE_REL,
+    TYPE_REL_ACK,
+};
 use crate::proto::{self, Input, Welcome};
 use crate::proto8;
-use crate::session::{decode_rel_ack, encode_rel_ack, Session};
+use crate::session::{decode_rel_ack, encode_rel_ack, PathCandidate, Session};
 use crate::vehicles::EventOutcome;
 use crate::world::{World, SLOT_COUNT, SLOT_MASK};
 
@@ -85,7 +92,7 @@ pub const DEFAULT_PORT: u16 = 39400;
 pub const SESSION_IDLE_MS: u64 = 20_000;
 pub const PENDING_TTL_MS: u64 = 10_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bind: String,
     pub port: u16,
@@ -110,6 +117,30 @@ pub struct ServerConfig {
     /// Ed25519 join-token verification key. `None` keeps an open private test
     /// server; a public shard must set this.
     pub join_public_key: Option<[u8; crate::join::JOIN_PK_LEN]>,
+    /// Offer optional snapshot compression to clients that can decode it.
+    pub compress_snapshots: bool,
+    /// Rekey a send direction after this many records. Lower is safer for
+    /// tests; the default leaves a wide margin below 2^32.
+    pub rekey_records: u32,
+    /// Test-only fixed cookie secret.
+    #[cfg(test)]
+    cookie_secret: Option<[u8; 32]>,
+    /// Test-only bound for the token verify queue.
+    #[cfg(test)]
+    verify_queue_cap: usize,
+    /// Test-only gate: verify workers wait while this is false.
+    #[cfg(test)]
+    verify_queue_gate: Option<Arc<AtomicBool>>,
+    /// Test-only count of inits that reached the verify decision.
+    #[cfg(test)]
+    verify_queue_seen: Option<Arc<AtomicUsize>>,
+    /// Full authoritative game core. When set, protocol-8 messages go to it
+    /// instead of the small built-in world.
+    pub backend: Option<Arc<dyn GameBackend>>,
+    /// Set by the process signal handler to stop the loop cleanly.
+    pub shutdown: Option<Arc<AtomicBool>>,
+    /// Optional sink rendered at the loopback `/metrics` endpoint.
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl Default for ServerConfig {
@@ -134,6 +165,19 @@ impl Default for ServerConfig {
             quiet: false,
             heartbeat: None,
             join_public_key: None,
+            compress_snapshots: false,
+            rekey_records: crate::packet::DEFAULT_REKEY_RECORDS,
+            #[cfg(test)]
+            cookie_secret: None,
+            #[cfg(test)]
+            verify_queue_cap: VERIFY_QUEUE_CAP,
+            #[cfg(test)]
+            verify_queue_gate: None,
+            #[cfg(test)]
+            verify_queue_seen: None,
+            backend: None,
+            shutdown: None,
+            metrics: None,
         }
     }
 }
@@ -188,6 +232,21 @@ pub struct ServerReport {
     pub handshake_failures: u64,
     pub handshake_rate_limited: u64,
     pub join_rejected: u64,
+    /// Token inits dropped because the bounded verify queue was full.
+    pub join_verify_queue_full: u64,
+    /// Stateless cookie challenges sent. These allocate no pending slot.
+    pub cookies_challenged: u64,
+    /// Cookie-bearing inits with a cookie that did not match address or time.
+    pub cookie_failures: u64,
+    /// Sessions that moved to a validated new source address.
+    pub migrations: u64,
+    /// Sum of key epochs across live sessions; every increment is a rekey.
+    pub key_rekeys: u64,
+    /// Snapshots sent as deltas, and snapshots sent compressed.
+    pub delta_snapshots: u64,
+    pub compressed_snapshots: u64,
+    /// Delta failures reported by clients. Each forces a keyframe.
+    pub snapshot_nacks: u64,
     pub packets_in: u64,
     pub packets_out: u64,
     pub bytes_in: u64,
@@ -240,12 +299,35 @@ struct JobResult {
     handshake: Option<ServerHandshake>,
 }
 
+/// A token-bearing init waiting for Ed25519 verification off the packet thread.
+struct VerifyJob {
+    addr: SocketAddr,
+    init: Vec<u8>,
+}
+
+struct VerifyResult {
+    addr: SocketAddr,
+    /// Present only when the token is valid, so bad inits free their buffer.
+    init: Option<Vec<u8>>,
+    result: std::result::Result<(), u8>,
+}
+
+/// Bound on in-flight token checks. One full 8,192-client join fits.
+const VERIFY_QUEUE_CAP: usize = 8192;
+
 #[derive(Default)]
 struct Counters {
     handshakes: u64,
     handshake_failures: u64,
     rate_limited: u64,
     join_rejected: u64,
+    verify_queue_full: u64,
+    cookies_challenged: u64,
+    cookie_failures: u64,
+    migrations: u64,
+    delta_snapshots: u64,
+    compressed_snapshots: u64,
+    snapshot_nacks: u64,
     packets_in: u64,
     packets_out: u64,
     bytes_in: u64,
@@ -270,10 +352,23 @@ pub struct Server {
     reserved: Vec<bool>,
     salt: u32,
     world: World,
+    backend: Option<Arc<dyn GameBackend>>,
+    shutdown: Option<Arc<AtomicBool>>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+    backend_tick: u64,
     pending: HashMap<SocketAddr, Pending>,
     recent: HashMap<SocketAddr, (u32, u64)>,
     jobs: crossbeam_channel::Sender<Job>,
     results: crossbeam_channel::Receiver<JobResult>,
+    /// Set only when the server requires a join token. Verification runs on
+    /// a worker pool; this thread keeps the per-IP budget and slot allocation.
+    verify_jobs: Option<crossbeam_channel::Sender<VerifyJob>>,
+    verify_results: Option<crossbeam_channel::Receiver<VerifyResult>>,
+    verifying: HashSet<SocketAddr>,
+    verify_queue_cap: usize,
+    #[cfg(test)]
+    verify_queue_seen: Option<Arc<AtomicUsize>>,
+    cookie_secret: [u8; 32],
     ip_rate: HashMap<IpAddr, (u64, u32)>,
     counters: Counters,
     start: Instant,
@@ -325,7 +420,13 @@ impl Server {
                 .name("pnet-handshake".into())
                 .spawn(move || {
                     while let Ok(job) = job_rx.recv() {
-                        let handshake = crypto::server_accept(&sk, &job.init, job.conn).ok();
+                        let span = tracing::debug_span!(
+                            "handshake",
+                            addr = %job.addr,
+                            slot = job.slot
+                        );
+                        let handshake =
+                            span.in_scope(|| crypto::server_accept(&sk, &job.init, job.conn).ok());
                         let _ = result_tx.send(JobResult {
                             addr: job.addr,
                             slot: job.slot,
@@ -336,12 +437,72 @@ impl Server {
                 })?;
         }
 
+        #[cfg(test)]
+        let (queue_cap, verify_gate, queue_seen) = (
+            cfg.verify_queue_cap,
+            cfg.verify_queue_gate.clone(),
+            cfg.verify_queue_seen.clone(),
+        );
+        #[cfg(not(test))]
+        let (queue_cap, verify_gate): (usize, Option<Arc<AtomicBool>>) = (VERIFY_QUEUE_CAP, None);
+        let queue_cap = queue_cap.max(1);
+
+        let (verify_jobs, verify_results) = match cfg.join_public_key {
+            Some(join_pk) => {
+                let (job_tx, job_rx) = crossbeam_channel::bounded(queue_cap);
+                let (result_tx, result_rx) = crossbeam_channel::unbounded();
+                for _ in 0..workers {
+                    let job_rx: crossbeam_channel::Receiver<VerifyJob> = job_rx.clone();
+                    let result_tx: crossbeam_channel::Sender<VerifyResult> = result_tx.clone();
+                    let gate = verify_gate.clone();
+                    thread::Builder::new()
+                        .name("pnet-verify".into())
+                        .spawn(move || {
+                            while let Some(gate) = &gate {
+                                if gate.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            while let Ok(job) = job_rx.recv() {
+                                let now_unix = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                let span = tracing::debug_span!(
+                                    "token_verify",
+                                    addr = %job.addr
+                                );
+                                let result = span.in_scope(|| {
+                                    crypto::verify_init_token(&job.init, &join_pk, now_unix)
+                                });
+                                let init = result.is_ok().then_some(job.init);
+                                let _ = result_tx.send(VerifyResult {
+                                    addr: job.addr,
+                                    init,
+                                    result,
+                                });
+                            }
+                        })?;
+                }
+                (Some(job_tx), Some(result_rx))
+            }
+            None => (None, None),
+        };
+
+        let backend = cfg.backend.clone();
+        let shutdown = cfg.shutdown.clone();
+        let metrics = cfg.metrics.clone();
         let now = Instant::now();
         let unix_start_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let salt = random_salt();
+        #[cfg(test)]
+        let cookie_secret = cfg.cookie_secret.unwrap_or_else(random_secret);
+        #[cfg(not(test))]
+        let cookie_secret = random_secret();
         let max_sessions = cfg.max_sessions.min(SLOT_COUNT).max(1);
         let players = Arc::new(AtomicU32::new(0));
         if let Some(heartbeat) = cfg.heartbeat.clone() {
@@ -368,10 +529,21 @@ impl Server {
             reserved: vec![false; SLOT_COUNT],
             salt,
             world: World::new(),
+            backend,
+            shutdown,
+            metrics,
+            backend_tick: 0,
             pending: HashMap::new(),
             recent: HashMap::new(),
             jobs: job_tx,
             results: result_rx,
+            verify_jobs,
+            verify_results,
+            verifying: HashSet::new(),
+            verify_queue_cap: queue_cap,
+            #[cfg(test)]
+            verify_queue_seen: queue_seen,
+            cookie_secret,
             ip_rate: HashMap::new(),
             counters: Counters::default(),
             start: now,
@@ -408,6 +580,13 @@ impl Server {
         // buffer at least as large as the largest accepted handshake.
         let mut buf = vec![0u8; MAX_DATAGRAM.max(crypto::MAX_INIT_LEN) + 64];
         loop {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                break;
+            }
             let now = self.now_ms();
             let mut received = 0usize;
             // Bounded batch: a greedy drain starves the 20 Hz snapshot pass
@@ -433,9 +612,16 @@ impl Server {
                     }
                 }
             }
+            self.drain_verify_results(now);
             self.drain_results(now);
             if now >= self.next_tick_ms {
-                self.world.tick();
+                if let Some(backend) = self.backend.clone() {
+                    self.backend_tick = self.backend_tick.wrapping_add(1);
+                    let frames = backend.tick();
+                    self.emit_frames(frames, now);
+                } else {
+                    self.world.tick();
+                }
                 self.next_tick_ms = now + (1000 / self.cfg.tick_hz.max(1)) as u64;
             }
             if now >= self.next_snapshot_ms {
@@ -450,19 +636,29 @@ impl Server {
                 self.next_reliable_ms = now + 50;
             }
             if now >= self.next_npc_ms {
-                self.send_npc_snapshots(now);
+                if let Some(backend) = self.backend.clone() {
+                    let frames = backend.periodic();
+                    self.emit_frames(frames, now);
+                } else {
+                    self.send_npc_snapshots(now);
+                }
                 self.next_npc_ms = now + 100;
             }
             if now >= self.next_sweep_ms {
-                self.sweep(now);
+                if self.backend.is_none() {
+                    self.sweep(now);
+                }
                 self.next_sweep_ms = now + 1000;
             }
             if now >= self.next_house_ms {
                 self.housekeeping(now);
                 self.next_house_ms = now + 1000;
             }
-            if !self.cfg.quiet && now >= self.next_status_ms {
-                self.print_status(now);
+            if now >= self.next_status_ms {
+                if !self.cfg.quiet {
+                    self.print_status(now);
+                }
+                self.publish_metrics();
                 self.next_status_ms = now + 1000;
             }
             if self.cfg.seconds > 0 && now >= self.cfg.seconds * 1000 {
@@ -472,6 +668,7 @@ impl Server {
                 thread::sleep(Duration::from_micros(200));
             }
         }
+        self.publish_metrics();
         let report = self.report();
         if !self.cfg.quiet {
             println!("{}", serde_json::to_string(&report)?);
@@ -498,6 +695,19 @@ impl Server {
             handshake_failures: self.counters.handshake_failures,
             handshake_rate_limited: self.counters.rate_limited,
             join_rejected: self.counters.join_rejected,
+            join_verify_queue_full: self.counters.verify_queue_full,
+            cookies_challenged: self.counters.cookies_challenged,
+            cookie_failures: self.counters.cookie_failures,
+            migrations: self.counters.migrations,
+            key_rekeys: self
+                .slots
+                .iter()
+                .filter_map(|session| session.as_ref())
+                .map(|session| session.tx.epoch() as u64)
+                .sum(),
+            delta_snapshots: self.counters.delta_snapshots,
+            compressed_snapshots: self.counters.compressed_snapshots,
+            snapshot_nacks: self.counters.snapshot_nacks,
             packets_in: self.counters.packets_in,
             packets_out: self.counters.packets_out,
             bytes_in: self.counters.bytes_in,
@@ -520,8 +730,19 @@ impl Server {
                 .filter_map(|s| s.as_ref())
                 .map(|s| s.rel_tx.retransmits)
                 .sum(),
-            world_players: self.world.count(),
-            tick: self.world.tick,
+            world_players: if self.backend.is_some() {
+                self.slots
+                    .iter()
+                    .filter(|slot| slot.as_ref().is_some_and(|s| s.joined))
+                    .count()
+            } else {
+                self.world.count()
+            },
+            tick: if self.backend.is_some() {
+                self.backend_tick
+            } else {
+                self.world.tick
+            },
             tick_hz: self.cfg.tick_hz,
             snapshot_hz: self.cfg.snapshot_hz,
             max_entities: self.cfg.max_entities,
@@ -535,6 +756,113 @@ impl Server {
             flow_rtt_ms_avg: flow.3,
             flow_paced: flow.4,
         }
+    }
+
+    /// Publish a snapshot of the counters for the metrics endpoint. Runs on
+    /// the packet loop once per second; it never blocks on the endpoint.
+    fn publish_metrics(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let flow = self.flow_averages();
+        let sessions = self.slots.iter().filter(|slot| slot.is_some()).count() as u64;
+        metrics.sessions.store(sessions, Relaxed);
+        metrics
+            .sessions_peak
+            .store(self.counters.sessions_peak as u64, Relaxed);
+        metrics.handshakes.store(self.counters.handshakes, Relaxed);
+        metrics
+            .handshake_failures
+            .store(self.counters.handshake_failures, Relaxed);
+        metrics
+            .handshake_rate_limited
+            .store(self.counters.rate_limited, Relaxed);
+        metrics
+            .join_rejected
+            .store(self.counters.join_rejected, Relaxed);
+        metrics
+            .join_verify_queue_full
+            .store(self.counters.verify_queue_full, Relaxed);
+        metrics
+            .cookies_challenged
+            .store(self.counters.cookies_challenged, Relaxed);
+        metrics
+            .cookie_failures
+            .store(self.counters.cookie_failures, Relaxed);
+        metrics.migrations.store(self.counters.migrations, Relaxed);
+        let rekeys: u64 = self
+            .slots
+            .iter()
+            .filter_map(|session| session.as_ref())
+            .map(|session| session.tx.epoch() as u64)
+            .sum();
+        metrics.key_rekeys.store(rekeys, Relaxed);
+        metrics.packets_in.store(self.counters.packets_in, Relaxed);
+        metrics
+            .packets_out
+            .store(self.counters.packets_out, Relaxed);
+        metrics.bytes_in.store(self.counters.bytes_in, Relaxed);
+        metrics.bytes_out.store(self.counters.bytes_out, Relaxed);
+        metrics
+            .snapshots_sent
+            .store(self.counters.snapshots_sent, Relaxed);
+        metrics
+            .delta_snapshots
+            .store(self.counters.delta_snapshots, Relaxed);
+        metrics
+            .compressed_snapshots
+            .store(self.counters.compressed_snapshots, Relaxed);
+        metrics.inputs.store(self.counters.inputs, Relaxed);
+        metrics.violations.store(self.counters.violations, Relaxed);
+        metrics
+            .send_errors
+            .store(self.counters.send_errors, Relaxed);
+        metrics
+            .recv_errors
+            .store(self.counters.recv_errors, Relaxed);
+        let (reliable_sent, reliable_retransmits) = self
+            .slots
+            .iter()
+            .filter_map(|session| session.as_ref())
+            .fold((0u64, 0u64), |(sent, retransmits), session| {
+                (
+                    sent + session.rel_tx.enqueued,
+                    retransmits + session.rel_tx.retransmits,
+                )
+            });
+        metrics.reliable_sent.store(reliable_sent, Relaxed);
+        metrics
+            .reliable_retransmits
+            .store(reliable_retransmits, Relaxed);
+        let players = if self.backend.is_some() {
+            self.slots
+                .iter()
+                .filter(|slot| slot.as_ref().is_some_and(|session| session.joined))
+                .count()
+        } else {
+            self.world.count()
+        };
+        metrics.world_players.store(players as u64, Relaxed);
+        metrics.tick.store(self.world.tick, Relaxed);
+        metrics
+            .snapshot_pass_last_ms
+            .store(self.snapshot_pass_last_ms, Relaxed);
+        metrics
+            .snapshot_pass_max_ms
+            .store(self.snapshot_pass_max_ms, Relaxed);
+        metrics.loop_lag_max_ms.store(self.loop_lag_max_ms, Relaxed);
+        metrics.flow_paced.store(flow.4, Relaxed);
+        metrics
+            .flow_loss_pct_x100
+            .store((flow.0 * 100.0) as u64, Relaxed);
+        metrics
+            .flow_rate_hz_x100
+            .store((flow.1 * 100.0) as u64, Relaxed);
+        metrics.flow_cwnd_bytes.store(flow.2 as u64, Relaxed);
+        metrics
+            .flow_rtt_ms_x100
+            .store((flow.3 * 100.0) as u64, Relaxed);
     }
 
     fn flow_averages(&self) -> (f64, f64, f64, f64, u64) {
@@ -583,6 +911,10 @@ impl Server {
             "peak": self.counters.sessions_peak,
             "handshakes": self.counters.handshakes,
             "join_rejected": self.counters.join_rejected,
+            "join_verify_queue_full": self.counters.verify_queue_full,
+            "cookies_challenged": self.counters.cookies_challenged,
+            "cookie_failures": self.counters.cookie_failures,
+            "migrations": self.counters.migrations,
             "packets_in": self.counters.packets_in,
             "packets_out": self.counters.packets_out,
             "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
@@ -633,7 +965,49 @@ impl Server {
             let Some(session) = self.slots[slot as usize].as_mut() else {
                 return;
             };
-            if session.conn != header.conn || session.addr != addr {
+            if session.conn != header.conn {
+                return;
+            }
+            if session.addr != addr {
+                // The session may be moving to a new NAT binding. Authenticate
+                // the datagram first: only the real peer holds the key. The old
+                // address stays authoritative until the new one echoes a
+                // nonce that arrived on the new path.
+                let Some((candidate, plain_len)) = session.rx.open(data) else {
+                    return;
+                };
+                session.last_seen_ms = now;
+                session.bytes_in += data.len() as u64;
+                let body = &data[HDR..HDR + plain_len];
+                if candidate.ty == TYPE_PATH_RESPONSE && plain_len == 16 {
+                    let matched = session.path_candidate.as_ref().is_some_and(|candidate| {
+                        candidate.addr == addr && candidate.nonce[..] == body[..]
+                    });
+                    if matched {
+                        session.addr = addr;
+                        session.path_candidate = None;
+                        self.counters.migrations += 1;
+                    }
+                    return;
+                }
+                // Reuse the nonce while a challenge to this address is fresh.
+                // A burst of records from the new path must not race several
+                // challenges and invalidate the response that is in flight.
+                let nonce = match session.path_candidate.take() {
+                    Some(candidate)
+                        if candidate.addr == addr
+                            && now.saturating_sub(candidate.created_ms) < 5_000 =>
+                    {
+                        candidate.nonce
+                    }
+                    _ => random_nonce(),
+                };
+                session.path_candidate = Some(PathCandidate {
+                    addr,
+                    nonce,
+                    created_ms: now,
+                });
+                let _ = session.send_plain_to(&self.socket, TYPE_PATH_CHALLENGE, addr, &nonce, now);
                 return;
             }
             session.last_seen_ms = now;
@@ -656,6 +1030,10 @@ impl Server {
                                 if input.seq <= session.last_input_seq {
                                     return;
                                 }
+                                session.delta_enabled =
+                                    input.flags & proto::FLAG_DELTA_CAPABLE != 0;
+                                session.compress_enabled = self.cfg.compress_snapshots
+                                    && input.flags & proto::FLAG_COMPRESS_CAPABLE != 0;
                                 session.last_input_seq = input.seq;
                                 session.inputs += 1;
                                 self.counters.inputs += 1;
@@ -675,7 +1053,9 @@ impl Server {
                             if self.cfg.protocol != Protocol::Game {
                                 return;
                             }
-                            if let Some(proto8::ClientMessage::Player(player)) =
+                            if self.backend.is_some() {
+                                ready.push((proto::KIND_APP8, body[1..].to_vec()));
+                            } else if let Some(proto8::ClientMessage::Player(player)) =
                                 proto8::decode_client(&body[1..])
                             {
                                 if player.seq <= session.last_input_seq {
@@ -726,6 +1106,18 @@ impl Server {
                             // Voice and other protocol-8 app messages may arrive
                             // on the unreliable path, as the game adapter sends them.
                             ready.push((proto::KIND_APP8, body[1..].to_vec()));
+                        }
+                        proto::KIND_SNAPSHOT_ACK => {
+                            if let Some(tick) = proto::decode_snapshot_ack(body) {
+                                session.snapshot_ack_tick = tick;
+                                session.snapshot_acked = true;
+                            }
+                        }
+                        proto::KIND_SNAPSHOT_NACK => {
+                            if proto::decode_snapshot_nack(body).is_some() {
+                                session.force_keyframe = true;
+                                self.counters.snapshot_nacks += 1;
+                            }
                         }
                         proto::KIND_PING => {
                             if body.len() >= 5 {
@@ -790,12 +1182,48 @@ impl Server {
         let Some(proto8::ClientMessage::Hello {
             version,
             name,
-            token: _,
+            token,
         }) = proto8::decode_client(&body)
         else {
             return;
         };
         if version != pnet_core_protocol_version() {
+            self.reject_join(slot, "protocol mismatch", now);
+            return;
+        }
+        if let Some(backend) = self.backend.clone() {
+            let ticket = match backend.join(slot, &name, &token) {
+                Ok(ticket) => ticket,
+                Err(reason) => {
+                    self.reject_join(slot, &reason, now);
+                    return;
+                }
+            };
+            if ticket.welcome.len() > crate::session::MAX_RELIABLE_BODY {
+                self.counters.send_errors += 1;
+                self.reject_join(slot, "welcome does not fit one reliable frame", now);
+                return;
+            }
+            {
+                let Some(session) = self.slots[slot as usize].as_mut() else {
+                    return;
+                };
+                if session.joined {
+                    return;
+                }
+                session.player_id = ticket.player_id;
+                session.name = ticket.name;
+                session.rel_tx.enqueue(
+                    proto::KIND_WELCOME8,
+                    &ticket.welcome,
+                    session.rel_rx.ack(),
+                    now,
+                );
+                session.joined = true;
+                session.last_welcome_ms = now;
+                let _ = session.send_due_reliable(&self.socket, now);
+            }
+            self.emit_frames(ticket.frames, now);
             return;
         }
         {
@@ -812,6 +1240,23 @@ impl Server {
         self.send_welcome(slot, now);
     }
 
+    fn reject_join(&mut self, slot: u32, reason: &str, now: u64) {
+        let reason: String = reason.chars().take(200).collect();
+        let message = proto8::ServerMessage::Kick { reason };
+        let Ok(bytes) = bincode::serialize(&message) else {
+            return;
+        };
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        session
+            .rel_tx
+            .enqueue(proto::KIND_APP8, &bytes, session.rel_rx.ack(), now);
+        session.joined = false;
+        let _ = session.send_due_reliable(&self.socket, now);
+        self.counters.join_rejected = self.counters.join_rejected.saturating_add(1);
+    }
+
     /// Protocol-8 application messages from a joined game client. Chat is
     /// broadcast, ping is answered, voice is relayed by distance, and vehicle
     /// and NPC messages go to the authoritative stores.
@@ -819,9 +1264,6 @@ impl Server {
         if self.cfg.protocol != Protocol::Game {
             return;
         }
-        let Some(message) = proto8::decode_client(body) else {
-            return;
-        };
         let (player_id, name, joined) = match self.slots.get(slot as usize).and_then(|s| s.as_ref())
         {
             Some(session) => (session.player_id, session.name.clone(), session.joined),
@@ -830,6 +1272,14 @@ impl Server {
         if !joined {
             return;
         }
+        if let Some(backend) = self.backend.clone() {
+            let frames = backend.message(player_id, body);
+            self.emit_frames(frames, now);
+            return;
+        }
+        let Some(message) = proto8::decode_client(body) else {
+            return;
+        };
         let server_ms = self.unix_start_ms + now;
         match message {
             proto8::ClientMessage::Event(proto8::ClientEvent::Ping { client_time_ms }) => {
@@ -1089,6 +1539,73 @@ impl Server {
         }
     }
 
+    /// Send backend application frames. A targeted frame resolves the
+    /// authoritative player id to the current transport slot, so a recycled
+    /// slot can never receive another player's event.
+    fn emit_frames(&mut self, frames: Vec<AppFrame>, now: u64) {
+        for frame in frames {
+            let targets: Vec<usize> = match frame.target {
+                Some(player_id) => self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, session)| {
+                        session
+                            .as_ref()
+                            .filter(|session| session.joined && session.player_id == player_id)
+                            .map(|_| index)
+                    })
+                    .collect(),
+                None => self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, session)| {
+                        session
+                            .as_ref()
+                            .filter(|session| session.joined)
+                            .map(|_| index)
+                    })
+                    .collect(),
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let mut unreliable = Vec::with_capacity(frame.data.len() + 1);
+            if !frame.reliable {
+                unreliable.push(proto::KIND_APP8);
+                unreliable.extend_from_slice(&frame.data);
+            }
+            for index in targets {
+                let Some(session) = self.slots[index].as_mut() else {
+                    continue;
+                };
+                if !session.joined {
+                    continue;
+                }
+                let sent = if frame.reliable {
+                    session.rel_tx.enqueue(
+                        proto::KIND_APP8,
+                        &frame.data,
+                        session.rel_rx.ack(),
+                        now,
+                    );
+                    session.send_due_reliable(&self.socket, now).unwrap_or(0)
+                } else {
+                    send_payload(session, &self.socket, &unreliable, now).unwrap_or(0)
+                };
+                if sent > 0 {
+                    self.counters.packets_out += 1;
+                    self.counters.bytes_out += sent as u64;
+                }
+                if frame.close {
+                    session.joined = false;
+                    session.last_seen_ms = now.saturating_sub(SESSION_IDLE_MS);
+                }
+            }
+        }
+    }
+
     fn send_reliable_message(&mut self, slot: u32, message: &proto8::ServerMessage) {
         if self.cfg.protocol != Protocol::Game {
             return;
@@ -1110,6 +1627,22 @@ impl Server {
     }
 
     fn on_init(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
+        let now_unix = (self.unix_start_ms + now) / 1000;
+        let Ok(meta) = crypto::init_meta(data) else {
+            return;
+        };
+        // Stateless cookie first: no slot, no queue entry and no ML-KEM work
+        // happen until the claimed source has answered a challenge. A spoofed
+        // source therefore fills no pending slot.
+        if meta.cookie.len() != crypto::COOKIE_LEN {
+            self.send_cookie_challenge(addr, now_unix);
+            return;
+        }
+        if !crypto::verify_cookie(&self.cookie_secret, meta.cookie, addr, now_unix) {
+            self.counters.cookie_failures += 1;
+            self.send_cookie_challenge(addr, now_unix);
+            return;
+        }
         // A retried init for an already authenticated pending handshake can
         // resend its accept without doing the token check again.
         if let Some(pending) = self.pending.get(&addr) {
@@ -1118,33 +1651,64 @@ impl Server {
             }
             return;
         }
-        // Charge every new attempt to the per-IP budget before the Ed25519
-        // verification, so forged tokens cannot bypass admission control.
+        // A retry while the token check is in flight is ignored. The first
+        // attempt already spent one slot in the per-IP budget.
+        if self.verifying.contains(&addr) {
+            return;
+        }
+        // Charge every new attempt to the per-IP budget before the token
+        // check, so forged tokens cannot bypass admission control.
         if !self.allow_ip(addr.ip(), now) {
             self.counters.rate_limited += 1;
             return;
         }
-        if let Some(public_key) = self.cfg.join_public_key {
-            let now_unix = (self.unix_start_ms + now) / 1000;
-            if let Err(reason) = crypto::verify_init_token(data, &public_key, now_unix) {
-                self.counters.join_rejected = self.counters.join_rejected.saturating_add(1);
-                let reject = crypto::reject_packet(reason);
-                let _ = self.socket.send_to(&reject, addr);
-                return;
+        if let Some(jobs) = self.verify_jobs.clone() {
+            // The queue is bounded. A full queue drops the init; the client
+            // retries after 250 ms and nothing is allocated here.
+            if self.verifying.len() >= self.verify_queue_cap {
+                self.counters.verify_queue_full += 1;
+            } else if jobs
+                .try_send(VerifyJob {
+                    addr,
+                    init: data.to_vec(),
+                })
+                .is_ok()
+            {
+                self.verifying.insert(addr);
             }
+            #[cfg(test)]
+            if let Some(seen) = &self.verify_queue_seen {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            return;
         }
+        self.begin_handshake(addr, data.to_vec(), now);
+    }
+
+    fn send_cookie_challenge(&mut self, addr: SocketAddr, now_unix: u64) {
+        let challenge = crypto::cookie_challenge(&self.cookie_secret, addr, now_unix);
+        let _ = self.socket.send_to(&challenge, addr);
+        self.counters.cookies_challenged += 1;
+    }
+
+    /// Reserve a slot and queue the ML-KEM job. Call only after a valid token
+    /// check, or on an open server, so a bad token never owns a slot.
+    fn begin_handshake(&mut self, addr: SocketAddr, init: Vec<u8>, now: u64) {
         let Some(slot) = self.alloc_slot() else {
             self.counters.handshake_failures += 1;
             return;
         };
         let conn = self.salt | slot;
-        let job = Job {
-            addr,
-            slot,
-            conn,
-            init: data.to_vec(),
-        };
-        if self.jobs.try_send(job).is_err() {
+        if self
+            .jobs
+            .try_send(Job {
+                addr,
+                slot,
+                conn,
+                init,
+            })
+            .is_err()
+        {
             self.release_slot(slot);
             return;
         }
@@ -1159,6 +1723,28 @@ impl Server {
                 bad_confirms: 0,
             },
         );
+    }
+
+    fn drain_verify_results(&mut self, now: u64) {
+        let Some(receiver) = self.verify_results.take() else {
+            return;
+        };
+        while let Ok(result) = receiver.try_recv() {
+            self.verifying.remove(&result.addr);
+            match result.result {
+                Ok(()) => {
+                    if let Some(init) = result.init {
+                        self.begin_handshake(result.addr, init, now);
+                    }
+                }
+                Err(reason) => {
+                    self.counters.join_rejected = self.counters.join_rejected.saturating_add(1);
+                    let reject = crypto::reject_packet(reason);
+                    let _ = self.socket.send_to(&reject, result.addr);
+                }
+            }
+        }
+        self.verify_results = Some(receiver);
     }
 
     fn on_confirm(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
@@ -1217,6 +1803,7 @@ impl Server {
             handshake.keys(),
             now,
             self.cfg.snapshot_hz,
+            self.cfg.rekey_records,
         );
         self.slots[pending.slot as usize] = Some(session);
         // The session now owns the slot; do not put it back on the free list.
@@ -1258,6 +1845,29 @@ impl Server {
     }
 
     fn send_welcome(&mut self, slot: u32, now: u64) {
+        if let Some(backend) = self.backend.clone() {
+            let player_id = self.slots[slot as usize]
+                .as_ref()
+                .map(|session| session.player_id)
+                .unwrap_or(0);
+            let Some(welcome) = backend.welcome(player_id) else {
+                return;
+            };
+            if welcome.len() > crate::session::MAX_RELIABLE_BODY {
+                self.counters.send_errors += 1;
+                return;
+            }
+            let Some(session) = self.slots[slot as usize].as_mut() else {
+                return;
+            };
+            session
+                .rel_tx
+                .enqueue(proto::KIND_WELCOME8, &welcome, session.rel_rx.ack(), now);
+            session.joined = true;
+            session.last_welcome_ms = now;
+            let _ = session.send_due_reliable(&self.socket, now);
+            return;
+        }
         let protocol = self.cfg.protocol;
         let player_id = slot as u64 + 1;
         let tick_hz = self.cfg.tick_hz.min(u16::MAX as u32) as u16;
@@ -1339,6 +1949,12 @@ impl Server {
     }
 
     fn send_snapshots(&mut self, now: u64) {
+        let span = tracing::debug_span!(
+            "snapshot_pass",
+            sessions = self.slots.len(),
+            threads = self.cfg.snapshot_threads
+        );
+        let _enter = span.enter();
         let pass_start = Instant::now();
         let server_ms = self.unix_start_ms + now;
         self.world.rebuild_grid();
@@ -1348,8 +1964,9 @@ impl Server {
         let sock = &self.socket;
         let cfg = &self.cfg;
         let frame_ref = &frame;
+        let backend = self.backend.as_deref();
         let world_snapshot = self.world_snapshot;
-        let (sent, bytes, errors) = std::thread::scope(|scope| {
+        let (sent, bytes, errors, deltas, compressed) = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for (index, slice) in self.slots.chunks_mut(chunk_size).enumerate() {
                 handles.push(scope.spawn(move || {
@@ -1357,6 +1974,7 @@ impl Server {
                         sock,
                         cfg,
                         frame_ref,
+                        backend,
                         slice,
                         index * chunk_size,
                         now,
@@ -1368,19 +1986,25 @@ impl Server {
             let mut sent = 0u64;
             let mut bytes = 0u64;
             let mut errors = 0u64;
+            let mut deltas = 0u64;
+            let mut compressed = 0u64;
             for handle in handles {
-                let (chunk_sent, chunk_bytes, chunk_errors) =
+                let (chunk_sent, chunk_bytes, chunk_errors, chunk_deltas, chunk_compressed) =
                     handle.join().expect("sender panicked");
                 sent += chunk_sent;
                 bytes += chunk_bytes;
                 errors += chunk_errors;
+                deltas += chunk_deltas;
+                compressed += chunk_compressed;
             }
-            (sent, bytes, errors)
+            (sent, bytes, errors, deltas, compressed)
         });
         self.counters.packets_out += sent;
         self.counters.bytes_out += bytes;
         self.counters.snapshots_sent += sent;
         self.counters.send_errors += errors;
+        self.counters.delta_snapshots += deltas;
+        self.counters.compressed_snapshots += compressed;
         let elapsed = pass_start.elapsed().as_millis() as u64;
         self.snapshot_pass_last_ms = elapsed;
         self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(elapsed);
@@ -1416,6 +2040,7 @@ impl Server {
             }
         }
         let mut stale_slots = Vec::new();
+        let mut stale_players = Vec::new();
         for slot in 0..self.slots.len() {
             let stale = self.slots[slot]
                 .as_ref()
@@ -1424,18 +2049,28 @@ impl Server {
             if stale {
                 if let Some(session) = self.slots[slot].take() {
                     stale_slots.push(session.slot);
+                    if session.joined {
+                        stale_players.push(session.player_id);
+                    }
                     self.push_free(session.slot);
                 }
             }
         }
         if !stale_slots.is_empty() {
-            // One pass over the surviving players, not one per timed-out
-            // session: a mass disconnect must not make housekeeping O(n²).
-            let leaving = self
-                .world
-                .leave_many(&stale_slots, now, self.unix_start_ms + now);
-            for event in leaving {
-                self.broadcast_event(event, now);
+            if let Some(backend) = self.backend.clone() {
+                for player_id in stale_players {
+                    let frames = backend.leave(player_id);
+                    self.emit_frames(frames, now);
+                }
+            } else {
+                // One pass over the surviving players, not one per timed-out
+                // session: a mass disconnect must not make housekeeping O(n²).
+                let leaving = self
+                    .world
+                    .leave_many(&stale_slots, now, self.unix_start_ms + now);
+                for event in leaving {
+                    self.broadcast_event(event, now);
+                }
             }
         }
         self.recent
@@ -1503,16 +2138,19 @@ fn send_chunk(
     sock: &UdpSocket,
     cfg: &ServerConfig,
     frame: &crate::world::Frame,
+    backend: Option<&dyn GameBackend>,
     sessions: &mut [Option<Session>],
     base: usize,
     now: u64,
     server_ms: u64,
     world_snapshot: proto8::WorldSnapshot,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, u64, u64) {
     let mut plain = Vec::with_capacity(1024);
     let mut sent = 0u64;
     let mut bytes = 0u64;
     let mut errors = 0u64;
+    let mut deltas = 0u64;
+    let mut compressed = 0u64;
     for (offset, slot) in sessions.iter_mut().enumerate() {
         let Some(session) = slot.as_mut() else {
             continue;
@@ -1521,6 +2159,8 @@ fn send_chunk(
             continue;
         }
         let slot = (base + offset) as u32;
+        let mut was_delta = false;
+        let mut was_compressed = false;
         let result = match cfg.protocol {
             Protocol::Compact => {
                 // Gate before building and encrypting. A pacer skip must not
@@ -1528,10 +2168,95 @@ fn send_chunk(
                 if !session.flow.try_snapshot(now) {
                     continue;
                 }
-                if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, &mut plain) {
+                // Keep the old byte builder for plain clients. Delta and
+                // compression clients pay for a decoded snapshot value because
+                // they need the previous frame to diff against.
+                if !session.delta_enabled && !session.compress_enabled {
+                    if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, &mut plain) {
+                        continue;
+                    }
+                    session.send_plain(sock, TYPE_DATA, &plain, now)
+                } else {
+                    let Some(snapshot) =
+                        frame.snapshot_view(slot, cfg.radius_m, cfg.max_entities, now)
+                    else {
+                        continue;
+                    };
+                    // The base is the newest snapshot the client confirmed.
+                    // The client stores recent frames and applies the delta to
+                    // that exact base, so a lost ACK does not stall the chain
+                    // and a value that changes and changes back stays correct.
+                    let base = session
+                        .snapshot_acked
+                        .then(|| {
+                            session
+                                .snapshot_history
+                                .iter()
+                                .rev()
+                                .find(|sent| sent.tick == session.snapshot_ack_tick)
+                        })
+                        .flatten();
+                    // An ACK that stayed in flight longer than the history
+                    // window must not pin every later frame to a keyframe.
+                    let acked_base_lost = session.snapshot_acked && base.is_none();
+                    if acked_base_lost {
+                        session.snapshot_acked = false;
+                    }
+                    let keyframe = !session.delta_enabled
+                        || base.is_none()
+                        || session.force_keyframe
+                        || session.snapshot_frames >= proto::KEYFRAME_INTERVAL;
+                    let mut delta = false;
+                    if keyframe {
+                        snapshot.encode_into(&mut plain);
+                        session.snapshot_frames = 0;
+                    } else {
+                        proto::encode_delta(base.expect("checked above"), &snapshot, &mut plain);
+                        session.snapshot_frames += 1;
+                        delta = true;
+                    }
+                    session.snapshot_history.push_back(snapshot);
+                    while session.snapshot_history.len() > crate::session::SNAPSHOT_HISTORY {
+                        session.snapshot_history.pop_front();
+                    }
+                    session.force_keyframe = false;
+                    was_delta = delta;
+                    if session.compress_enabled {
+                        let packed = proto::compress(&plain);
+                        if !packed.is_empty() && packed.len() + 1 < plain.len() {
+                            let mut framed = Vec::with_capacity(packed.len() + 1);
+                            framed.push(if delta {
+                                proto::KIND_SNAPSHOT_DELTA_Z
+                            } else {
+                                proto::KIND_SNAPSHOT_Z
+                            });
+                            framed.extend_from_slice(&packed);
+                            let result = session.send_plain(sock, TYPE_DATA, &framed, now);
+                            was_compressed = result.is_ok();
+                            result
+                        } else {
+                            session.send_plain(sock, TYPE_DATA, &plain, now)
+                        }
+                    } else {
+                        session.send_plain(sock, TYPE_DATA, &plain, now)
+                    }
+                }
+            }
+            Protocol::Game if backend.is_some() => {
+                if !session.flow.try_snapshot(now) {
                     continue;
                 }
-                session.send_plain(sock, TYPE_DATA, &plain, now)
+                let Some(body) = backend.and_then(|backend| backend.snapshot(session.player_id))
+                else {
+                    continue;
+                };
+                plain.clear();
+                plain.push(proto::KIND_SNAPSHOT8);
+                plain.extend_from_slice(&body);
+                let framed = std::mem::take(&mut plain);
+                let result = send_payload(session, sock, &framed, now);
+                plain = framed;
+                result
             }
             Protocol::Game => {
                 if !session.flow.try_snapshot(now) {
@@ -1570,11 +2295,17 @@ fn send_chunk(
                 session.snapshots_sent += 1;
                 sent += 1;
                 bytes += n as u64;
+                if was_delta {
+                    deltas += 1;
+                }
+                if was_compressed {
+                    compressed += 1;
+                }
             }
             Err(_) => errors += 1,
         }
     }
-    (sent, bytes, errors)
+    (sent, bytes, errors, deltas, compressed)
 }
 
 /// Send one application message, splitting it into unreliable fragments when
@@ -1716,6 +2447,18 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
     Ok(())
 }
 
+fn random_secret() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    getrandom::getrandom(&mut out).expect("rng");
+    out
+}
+
+fn random_nonce() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    getrandom::getrandom(&mut out).expect("rng");
+    out
+}
+
 fn random_salt() -> u32 {
     loop {
         let mut bytes = [0u8; 4];
@@ -1758,5 +2501,140 @@ mod tests {
             assert_eq!(salt & SLOT_MASK, 0);
             assert_ne!(salt, 0);
         }
+    }
+
+    #[test]
+    fn full_verify_queue_drops_extras_and_admits_nobody() {
+        use crate::crypto;
+        use crate::join;
+        use std::net::UdpSocket;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn init_with_token(token: &str, cookie: [u8; crypto::COOKIE_LEN]) -> Vec<u8> {
+            let mut init = vec![0u8; crypto::HS_INIT_FIXED];
+            init[..4].copy_from_slice(&crypto::HS_MAGIC);
+            init[4] = crypto::HS_VERSION;
+            init[5] = crypto::HS_INIT;
+            init.push(1);
+            init.push(b'A');
+            init.extend_from_slice(&(token.len() as u16).to_le_bytes());
+            init.extend_from_slice(token.as_bytes());
+            init.push(crypto::COOKIE_LEN as u8);
+            init.extend_from_slice(&cookie);
+            init
+        }
+
+        let dir = std::env::temp_dir().join(format!("pnet-verify-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_public, secret) = crypto::keygen(&dir).unwrap();
+        let join_public = crypto::load_join_public(&dir.join("join.pub")).unwrap();
+        let bad_dir = dir.join("bad");
+        crypto::join_keygen(&bad_dir).unwrap();
+        let bad_secret = crypto::load_join_secret(&bad_dir.join("join.key")).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = join::issue(&bad_secret, None, 600, now).unwrap();
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            max_sessions: 4,
+            quiet: true,
+            join_public_key: Some(join_public),
+            handshake_workers: 2,
+            shutdown: Some(shutdown.clone()),
+            verify_queue_cap: 2,
+            verify_queue_gate: Some(gate.clone()),
+            verify_queue_seen: Some(seen.clone()),
+            cookie_secret: Some([7u8; 32]),
+            ..Default::default()
+        };
+        let server = Server::new(cfg, crypto::load_secret(&secret).unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = thread::spawn(move || server.run());
+
+        let sockets: Vec<UdpSocket> = (0..8)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for socket in &sockets {
+            let cookie = crypto::cookie_for(&[7u8; 32], socket.local_addr().unwrap(), now);
+            let init = init_with_token(&token, cookie);
+            socket.send_to(&init, addr).unwrap();
+        }
+        // Both workers are gated, so two inits fill the queue and the other
+        // six are dropped and counted at the bound. Wait until the packet
+        // thread has handled all eight before letting the workers run.
+        let wait = std::time::Instant::now();
+        while seen.load(Ordering::SeqCst) < 8 {
+            assert!(
+                wait.elapsed() < Duration::from_secs(2),
+                "server did not process all eight inits"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        gate.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(500));
+        shutdown.store(true, Ordering::SeqCst);
+        let report = handle.join().unwrap().unwrap();
+
+        assert_eq!(report.join_verify_queue_full, 6);
+        assert_eq!(report.join_rejected, 2);
+        assert_eq!(report.join_verify_queue_full + report.join_rejected, 8);
+        assert_eq!(report.handshakes, 0);
+        assert_eq!(report.sessions_peak, 0);
+        assert_eq!(report.handshake_rate_limited, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_challenge_allocates_no_pending_slot() {
+        use crate::crypto;
+        use std::net::UdpSocket;
+
+        let dir = std::env::temp_dir().join(format!("pnet-cookie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_public, secret) = crypto::keygen(&dir).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            max_sessions: 4,
+            quiet: true,
+            shutdown: Some(shutdown.clone()),
+            cookie_secret: Some([9u8; 32]),
+            ..Default::default()
+        };
+        let server = Server::new(cfg, crypto::load_secret(&secret).unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = thread::spawn(move || server.run());
+
+        // A hand-built init with no cookie. It is shaped like a spoofed init:
+        // the server can answer the source but must not reserve a slot.
+        let mut init = vec![0u8; crypto::HS_INIT_FIXED];
+        init[..4].copy_from_slice(&crypto::HS_MAGIC);
+        init[4] = crypto::HS_VERSION;
+        init[5] = crypto::HS_INIT;
+        init.push(1);
+        init.push(b'A');
+        init.extend_from_slice(&0u16.to_le_bytes());
+        init.push(0);
+        let sockets: Vec<UdpSocket> = (0..32)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for socket in &sockets {
+            socket.send_to(&init, addr).unwrap();
+        }
+        thread::sleep(Duration::from_millis(300));
+        shutdown.store(true, Ordering::SeqCst);
+        let report = handle.join().unwrap().unwrap();
+        assert_eq!(report.cookies_challenged, 32);
+        assert_eq!(report.handshakes, 0);
+        assert_eq!(report.sessions_peak, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

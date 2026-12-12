@@ -11,10 +11,12 @@ use anyhow::{bail, Result};
 use socket2::SockRef;
 
 use crate::crypto::{self, ClientHandshake};
-use crate::packet::{RxKey, TxKey, HDR, TYPE_DATA, TYPE_REL, TYPE_REL_ACK};
-use crate::proto::{self, Input, Snapshot, Welcome};
+use crate::packet::{
+    RxKey, TxKey, HDR, TYPE_DATA, TYPE_PATH_CHALLENGE, TYPE_PATH_RESPONSE, TYPE_REL, TYPE_REL_ACK,
+};
+use crate::proto::{self, DeltaSnapshot, Input, Snapshot, Welcome};
 use crate::proto8;
-use crate::session::{decode_rel_ack, encode_rel_ack, ReliableRx, ReliableTx};
+use crate::session::{decode_rel_ack, encode_rel_ack, ReliableRx, ReliableTx, SNAPSHOT_HISTORY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -71,6 +73,11 @@ pub struct Client {
     pub self_pos: Option<[f32; 3]>,
     pub last_sent_input: Option<[f32; 3]>,
     pub last_snapshot: Option<Snapshot>,
+    /// Recently applied snapshots. A delta names its exact base, and the base
+    /// may be older than the newest applied frame when an ACK was lost. Apply
+    /// it to the stored base, never to the newer state: a field can change and
+    /// change back, so a diff against the old base omits it.
+    snapshot_history: VecDeque<Snapshot>,
     pub welcome: Option<Welcome>,
     pub rtt_ms: u32,
     pub bytes_in: u64,
@@ -83,6 +90,10 @@ pub struct Client {
     pub wan_jitter_ms: u32,
     pub wan_dropped: u64,
     pub wan_delayed: u64,
+    /// Path challenges answered. The server only switches after one echo.
+    pub path_responses: u64,
+    /// Delta frames that could not be applied; each sends one NACK.
+    pub snapshot_nacks: u64,
 
     tx: Option<TxKey>,
     rx: Option<RxKey>,
@@ -103,6 +114,21 @@ pub struct Client {
     frags: HashMap<u32, FragSet>,
     wan_rng: u32,
     wan_delay: VecDeque<(u64, Vec<u8>)>,
+}
+
+/// Apply a delta to the exact snapshot it names. The client may have newer
+/// frames than the base, but applying to the base is the only correct choice.
+fn rebase_delta(history: &VecDeque<Snapshot>, delta: &DeltaSnapshot) -> Option<Snapshot> {
+    history
+        .iter()
+        .rev()
+        .find(|snapshot| snapshot.tick == delta.base_tick)
+        .map(|base| delta.apply(base))
+}
+
+/// A snapshot is usable only when its tick is newer than the last one applied.
+fn snapshot_is_newer(last: Option<&Snapshot>, tick: u32) -> bool {
+    last.map_or(true, |snapshot| tick > snapshot.tick)
 }
 
 struct FragSet {
@@ -168,6 +194,7 @@ impl Client {
             self_pos: None,
             last_sent_input: None,
             last_snapshot: None,
+            snapshot_history: VecDeque::with_capacity(SNAPSHOT_HISTORY),
             welcome: None,
             rtt_ms: 0,
             bytes_in: 0,
@@ -178,6 +205,8 @@ impl Client {
             wan_jitter_ms: 0,
             wan_dropped: 0,
             wan_delayed: 0,
+            path_responses: 0,
+            snapshot_nacks: 0,
             tx: None,
             rx: None,
             handshake: Some(hs),
@@ -241,6 +270,26 @@ impl Client {
         };
         let n = self.socket.send_to(hs.init(), self.server)?;
         self.bytes_out += n as u64;
+        Ok(())
+    }
+
+    /// Bind a new local UDP socket and keep the session. The next record from
+    /// this address triggers a path challenge; the server switches only after
+    /// the client echoes the nonce on the new path.
+    pub fn rebind(&mut self) -> Result<()> {
+        let bind = if self.server.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind)?;
+        socket.set_nonblocking(true)?;
+        let sref = SockRef::from(&socket);
+        let _ = sref.set_recv_buffer_size(256 * 1024);
+        let _ = sref.set_send_buffer_size(32 * 1024);
+        self.socket = socket;
+        // A new local port is a new path; the old address must not get traffic.
+        self.last_ping_ms = self.last_tick_ms;
         Ok(())
     }
 
@@ -352,6 +401,20 @@ impl Client {
 
     fn handle_datagram(&mut self, data: &mut [u8], now_ms: u64, events: &mut Vec<ClientEvent>) {
         if data.len() >= 6 && &data[..4] == b"PNET" {
+            if data[5] == crypto::HS_CHALLENGE {
+                if let Some(cookie) = crypto::parse_cookie_challenge(data) {
+                    let mut ready = false;
+                    if let Some(handshake) = self.handshake.as_mut() {
+                        handshake.set_cookie(cookie);
+                        ready = true;
+                    }
+                    if ready {
+                        self.last_init_ms = now_ms;
+                        let _ = self.send_init();
+                    }
+                }
+                return;
+            }
             if data[5] == crypto::HS_REJECT {
                 // The reject is not authenticated. Do not let one spoofed
                 // datagram kill a handshake that may still succeed.
@@ -439,6 +502,14 @@ impl Client {
                     self.rel_tx.ack(ack);
                 }
             }
+            TYPE_PATH_CHALLENGE => {
+                if body.len() == 16 {
+                    let nonce = body.to_vec();
+                    if self.send_plain(TYPE_PATH_RESPONSE, &nonce).is_ok() {
+                        self.path_responses += 1;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -464,6 +535,7 @@ impl Client {
                 ..
             }) = crate::proto8::decode_server(body)
             {
+                self.reset_snapshot_state();
                 self.player_id = player_id;
                 self.welcomed = true;
                 self.ready_ms = now_ms;
@@ -484,6 +556,7 @@ impl Client {
         match body[0] {
             proto::KIND_WELCOME => {
                 if let Ok(welcome) = Welcome::decode(body) {
+                    self.reset_snapshot_state();
                     self.player_id = welcome.player_id;
                     self.welcomed = true;
                     self.ready_ms = now_ms;
@@ -493,11 +566,19 @@ impl Client {
             }
             proto::KIND_SNAPSHOT => {
                 if let Ok(snapshot) = Snapshot::decode(body) {
-                    self.snapshots += 1;
-                    self.self_pos = Some(snapshot.self_pos);
-                    self.peers_seen = snapshot.entities.len() as u32;
-                    self.last_snapshot = Some(snapshot);
-                    events.push(ClientEvent::Snapshot);
+                    // A delayed keyframe must not roll the client back.
+                    if snapshot_is_newer(self.last_snapshot.as_ref(), snapshot.tick) {
+                        self.accept_snapshot(snapshot, events);
+                    }
+                }
+            }
+            proto::KIND_SNAPSHOT_DELTA => match DeltaSnapshot::decode(body) {
+                Ok(delta) => self.apply_delta(&delta, events),
+                Err(_) => self.request_keyframe(),
+            },
+            proto::KIND_SNAPSHOT_Z | proto::KIND_SNAPSHOT_DELTA_Z => {
+                if let Ok(plain) = proto::decompress(&body[1..]) {
+                    self.handle_body(&plain, now_ms, events);
                 }
             }
             proto::KIND_WELCOME8 => {
@@ -507,6 +588,7 @@ impl Client {
                     ..
                 }) = crate::proto8::decode_server(body)
                 {
+                    self.reset_snapshot_state();
                     self.player_id = player_id;
                     self.welcomed = true;
                     self.ready_ms = now_ms;
@@ -520,6 +602,9 @@ impl Client {
                 if let Some(crate::proto8::ServerMessage::Snapshot(snapshot)) =
                     crate::proto8::decode_server(&body[1..])
                 {
+                    if !snapshot_is_newer(self.last_snapshot.as_ref(), snapshot.tick as u32) {
+                        return;
+                    }
                     self.snapshots8 += 1;
                     events.push(ClientEvent::App {
                         kind: proto::KIND_SNAPSHOT8,
@@ -554,6 +639,53 @@ impl Client {
             }
             _ => {}
         }
+    }
+
+    fn reset_snapshot_state(&mut self) {
+        self.last_snapshot = None;
+        self.snapshot_history.clear();
+    }
+
+    fn accept_snapshot(&mut self, snapshot: Snapshot, events: &mut Vec<ClientEvent>) {
+        self.snapshots += 1;
+        self.self_pos = Some(snapshot.self_pos);
+        self.peers_seen = snapshot.entities.len() as u32;
+        // Confirm every second frame. The server uses the newest acknowledged
+        // tick as the delta base, so it needs to know how far the client has
+        // advanced. Two frames per ack keeps the extra traffic small.
+        if self.snapshots % 2 == 0 {
+            let ack = proto::encode_snapshot_ack(snapshot.tick);
+            let _ = self.send_plain(TYPE_DATA, &ack);
+        }
+        self.snapshot_history.push_back(snapshot.clone());
+        while self.snapshot_history.len() > SNAPSHOT_HISTORY {
+            self.snapshot_history.pop_front();
+        }
+        self.last_snapshot = Some(snapshot);
+        events.push(ClientEvent::Snapshot);
+    }
+
+    fn apply_delta(&mut self, delta: &DeltaSnapshot, events: &mut Vec<ClientEvent>) {
+        let current = self.last_snapshot.as_ref().map(|s| s.tick).unwrap_or(0);
+        if delta.tick <= current {
+            // An older datagram arrived after a newer one. Drop it.
+            return;
+        }
+        if let Some(snapshot) = rebase_delta(&self.snapshot_history, delta) {
+            self.accept_snapshot(snapshot, events);
+        } else {
+            // The base is not in the recent history: it was lost, or it fell
+            // out of the window. Ask for one full frame instead of waiting
+            // for the periodic keyframe.
+            self.request_keyframe();
+        }
+    }
+
+    fn request_keyframe(&mut self) {
+        self.snapshot_nacks += 1;
+        let tick = self.last_snapshot.as_ref().map(|s| s.tick).unwrap_or(0);
+        let nack = proto::encode_snapshot_nack(tick);
+        let _ = self.send_plain(TYPE_DATA, &nack);
     }
 
     fn handle_frag(&mut self, body: &[u8], now_ms: u64, events: &mut Vec<ClientEvent>) {
@@ -710,10 +842,14 @@ impl Client {
         if !self.welcomed {
             return;
         }
+        // Declare the optional snapshot features on every input. The server
+        // enables them per session only when it sees this bit.
+        let mut input = *input;
+        input.flags |= proto::FLAG_DELTA_CAPABLE | proto::FLAG_COMPRESS_CAPABLE;
         let plain = match self.protocol {
             Protocol::Compact => input.encode(),
             Protocol::Game => {
-                let mut framed = proto8::player_input(input);
+                let mut framed = proto8::player_input(&input);
                 framed.insert(0, proto::KIND_PLAYER8);
                 framed
             }
@@ -797,5 +933,53 @@ mod tests {
         assert_eq!(Protocol::parse("compact").unwrap(), Protocol::Compact);
         assert_eq!(Protocol::parse("game").unwrap(), Protocol::Game);
         assert!(Protocol::parse("other").is_err());
+    }
+
+    #[test]
+    fn a_full_snapshot_must_be_newer_than_the_last_one() {
+        let snapshot = Snapshot {
+            tick: 7,
+            server_ms: 0,
+            self_pos: [0.0; 3],
+            entities: Vec::new(),
+        };
+        assert!(snapshot_is_newer(None, 1));
+        assert!(snapshot_is_newer(Some(&snapshot), 8));
+        assert!(!snapshot_is_newer(Some(&snapshot), 7));
+        assert!(!snapshot_is_newer(Some(&snapshot), 6));
+    }
+
+    #[test]
+    fn a_delta_is_applied_to_its_named_base_not_the_newest_state() {
+        let entity = |dx| crate::proto::Entity {
+            slot: 1,
+            dx,
+            dy: 0,
+            dz: 0,
+            yaw: 0,
+            flags: 0,
+        };
+        let snapshot = |tick, dx| Snapshot {
+            tick,
+            server_ms: tick as u64,
+            self_pos: [0.0; 3],
+            entities: vec![entity(dx)],
+        };
+        // The entity is at 10, moves to 20, then back to 10. The delta from
+        // tick 1 to tick 3 therefore carries no update for it.
+        let mut history = VecDeque::new();
+        history.push_back(snapshot(1, 10));
+        history.push_back(snapshot(2, 20));
+        let delta = DeltaSnapshot {
+            tick: 3,
+            server_ms: 3,
+            base_tick: 1,
+            self_pos: [0.0; 3],
+            removed: Vec::new(),
+            updated: Vec::new(),
+        };
+        let rebuilt = rebase_delta(&history, &delta).expect("base is in history");
+        assert_eq!(rebuilt.tick, 3);
+        assert_eq!(rebuilt.entities[0].dx, 10);
     }
 }

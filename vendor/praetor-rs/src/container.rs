@@ -104,15 +104,7 @@ pub fn encrypt_bytes(
     name: &[u8],
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    encrypt_stream(
-        &mut Cursor::new(pt),
-        pt.len() as u64,
-        &mut out,
-        master,
-        chunk_size,
-        pad_to,
-        name,
-    )?;
+    encrypt_stream(&mut Cursor::new(pt), pt.len() as u64, &mut out, master, chunk_size, pad_to, name)?;
     Ok(out)
 }
 
@@ -152,12 +144,8 @@ pub fn encrypt_stream<R: Read, W: Write>(
 
     let header = build_header(chunk_size, total, source_len, 0, name)?;
     let header_env = key.seal_random(&header, LABEL_HEADER)?;
-    writer
-        .write_all(&u32be(header_env.len() as u32))
-        .map_err(|_| Error::Malformed)?;
-    writer
-        .write_all(&header_env)
-        .map_err(|_| Error::Malformed)?;
+    writer.write_all(&u32be(header_env.len() as u32)).map_err(|_| Error::Malformed)?;
+    writer.write_all(&header_env).map_err(|_| Error::Malformed)?;
 
     let chunks = ((total + chunk_size as u64 - 1) / chunk_size as u64).max(1);
     let mut buf = vec![0u8; chunk_size];
@@ -167,9 +155,7 @@ pub fn encrypt_stream<R: Read, W: Write>(
         let real = chunk_size.min(source_len.saturating_sub(i * chunk_size as u64) as usize);
         let mut filled = 0usize;
         while filled < real {
-            let n = reader
-                .read(&mut buf[filled..real])
-                .map_err(|_| Error::Malformed)?;
+            let n = reader.read(&mut buf[filled..real]).map_err(|_| Error::Malformed)?;
             if n == 0 {
                 return Err(Error::Truncated);
             }
@@ -180,18 +166,11 @@ pub fn encrypt_stream<R: Read, W: Write>(
         }
         let last = i + 1 == chunks;
         let env = key.seal_random(&buf[..want], &chunk_aad(i, last))?;
-        writer
-            .write_all(&u32be(env.len() as u32))
-            .map_err(|_| Error::Malformed)?;
+        writer.write_all(&u32be(env.len() as u32)).map_err(|_| Error::Malformed)?;
         writer.write_all(&env).map_err(|_| Error::Malformed)?;
         made += want as u64;
     }
-    Ok(Meta {
-        bytes_in: source_len,
-        bytes_out: total,
-        chunks,
-        total: made,
-    })
+    Ok(Meta { bytes_in: source_len, bytes_out: total, chunks, total: made })
 }
 
 pub fn decrypt_stream<R: Read, W: Write>(
@@ -208,9 +187,7 @@ pub fn decrypt_stream<R: Read, W: Write>(
         return Err(Error::Truncated);
     }
     let mut header_env = vec![0u8; header_len];
-    reader
-        .read_exact(&mut header_env)
-        .map_err(|_| Error::Truncated)?;
+    reader.read_exact(&mut header_env).map_err(|_| Error::Truncated)?;
     let key = SealKey::new(master)?;
     let header = parse_header(&key.open(&header_env, LABEL_HEADER, false)?)?;
 
@@ -240,9 +217,7 @@ pub fn decrypt_stream<R: Read, W: Write>(
         }
         let take = ((header.real_size - written) as usize).min(plain.len());
         if take > 0 {
-            writer
-                .write_all(&plain[..take])
-                .map_err(|_| Error::Malformed)?;
+            writer.write_all(&plain[..take]).map_err(|_| Error::Malformed)?;
             written += take as u64;
         }
         index += 1;
@@ -281,15 +256,7 @@ pub fn encrypt_file(
     let tmp = temp_sibling(dst);
     let result = (|| -> Result<Meta> {
         let mut output = File::create(&tmp).map_err(|_| Error::Malformed)?;
-        let meta = encrypt_stream(
-            &mut input,
-            size,
-            &mut output,
-            master,
-            chunk_size,
-            pad_to,
-            name,
-        )?;
+        let meta = encrypt_stream(&mut input, size, &mut output, master, chunk_size, pad_to, name)?;
         output.sync_all().map_err(|_| Error::Malformed)?;
         Ok(meta)
     })();

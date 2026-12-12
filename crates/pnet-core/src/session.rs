@@ -7,11 +7,22 @@ use std::net::{SocketAddr, UdpSocket};
 
 use crate::flow::FlowControl;
 use crate::packet::{RxKey, TxKey, TYPE_REL};
-use crate::proto::{self, Reliable};
+use crate::proto::{self, Reliable, Snapshot};
 
 pub const RELIABLE_RTO_MS: u64 = 250;
 pub const RELIABLE_MAX_ATTEMPTS: u32 = 24;
 pub const MAX_RELIABLE_BODY: usize = 900;
+/// Snapshots kept per delta-capable session. The base is the newest snapshot
+/// the client acknowledged, so 16 frames cover about 0.8 s at 20 Hz, more than
+/// a WAN round trip plus a lost ack.
+pub const SNAPSHOT_HISTORY: usize = 16;
+
+/// A new source address that has not yet answered a path challenge.
+pub struct PathCandidate {
+    pub addr: SocketAddr,
+    pub nonce: [u8; 16],
+    pub created_ms: u64,
+}
 
 pub struct Session {
     pub conn: u32,
@@ -41,6 +52,25 @@ pub struct Session {
     pub violations: u64,
     pub last_voice_ms: u64,
     pub flow: FlowControl,
+    /// The client declared that it can apply delta snapshots.
+    pub delta_enabled: bool,
+    /// The client declared that it can decompress snapshots.
+    pub compress_enabled: bool,
+    /// Recent snapshots, newest last. A delta is encoded against the newest
+    /// one the client acknowledged, not against the last one sent, so one lost
+    /// delta does not break the chain.
+    pub snapshot_history: std::collections::VecDeque<Snapshot>,
+    /// Snapshot frames sent since the last full keyframe.
+    pub snapshot_frames: u32,
+    /// The newest snapshot tick the client confirmed.
+    pub snapshot_ack_tick: u32,
+    /// True after any snapshot ack. Before that, the first frame is a keyframe.
+    pub snapshot_acked: bool,
+    /// The client could not apply a delta and asked for a keyframe.
+    pub force_keyframe: bool,
+    /// Pending source-address validation. The old address stays authoritative
+    /// until the challenge is answered.
+    pub path_candidate: Option<PathCandidate>,
 }
 
 impl Session {
@@ -53,6 +83,7 @@ impl Session {
         keys: crate::crypto::SessionKeys,
         now_ms: u64,
         snapshot_hz: u32,
+        rekey_records: u32,
     ) -> Self {
         use crate::packet::{DIR_C2S, DIR_S2C};
         Self {
@@ -61,7 +92,7 @@ impl Session {
             addr,
             name,
             player_id: slot as u64 + 1,
-            tx: TxKey::new(&keys.s2c, DIR_S2C),
+            tx: TxKey::with_rekey_after(&keys.s2c, DIR_S2C, rekey_records),
             rx: RxKey::new(&keys.c2s, DIR_C2S),
             rel_tx: ReliableTx::default(),
             rel_rx: ReliableRx::default(),
@@ -82,6 +113,14 @@ impl Session {
             violations: 0,
             last_voice_ms: 0,
             flow: FlowControl::new(snapshot_hz, now_ms),
+            delta_enabled: false,
+            compress_enabled: false,
+            snapshot_history: std::collections::VecDeque::with_capacity(SNAPSHOT_HISTORY),
+            snapshot_frames: 0,
+            snapshot_ack_tick: 0,
+            snapshot_acked: false,
+            force_keyframe: false,
+            path_candidate: None,
         }
     }
 }
@@ -94,13 +133,27 @@ impl Session {
         plain: &[u8],
         now_ms: u64,
     ) -> io::Result<usize> {
+        let addr = self.addr;
+        self.send_plain_to(socket, ty, addr, plain, now_ms)
+    }
+
+    /// Send to an explicit address. Used for a path challenge before the new
+    /// address becomes authoritative.
+    pub fn send_plain_to(
+        &mut self,
+        socket: &UdpSocket,
+        ty: u8,
+        addr: SocketAddr,
+        plain: &[u8],
+        now_ms: u64,
+    ) -> io::Result<usize> {
         let seq = self.tx.next_seq();
         let (ack, bits) = self.rx.ack();
         let packet = self
             .tx
             .seal(ty, self.conn, ack, bits, plain)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
-        let n = socket.send_to(packet, self.addr)?;
+        let n = socket.send_to(packet, addr)?;
         self.bytes_out += n as u64;
         self.flow.on_sent(seq, n, now_ms);
         Ok(n)

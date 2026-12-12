@@ -1,5 +1,5 @@
 [Unit]
-Description=PRAETOR NET/1 raw UDP game server
+Description=Praetor Net shard
 After=network-online.target
 Wants=network-online.target
 
@@ -7,19 +7,28 @@ Wants=network-online.target
 Type=simple
 User=pnet
 Group=pnet
-EnvironmentFile=-/etc/pnet/pnet.env
 WorkingDirectory=/opt/pnet
+EnvironmentFile=-/etc/pnet/pnet.env
+# Open test shard. For a public shard, remove --allow-open, add
+# --join-public-key /etc/pnet/keys/join.pub, and issue signed join tokens.
 ExecStart=/opt/pnet/bin/pnet-server serve \
-  --bind 0.0.0.0 --port 49251 \
-  --key /etc/pnet/keys/server.key \
-  --join-public-key /etc/pnet/keys/join.pub \
-  --protocol game --sessions 2048 --tick-hz 30 --snapshot-hz 20 \
-  --radius 250 --entities 48 --snap-threads 2 \
-  --hs-per-ip 32 --name "Praetor Net" --quiet
-Restart=on-failure
-RestartSec=2
-LimitNOFILE=1048576
+    --bind 0.0.0.0 \
+    --port 39400 \
+    --key /etc/pnet/keys/server.key \
+    --protocol game \
+    --sessions 2048 \
+    --allow-open \
+    --admin-bind 127.0.0.1 \
+    --admin-port 39002 \
+    --quiet
+Restart=always
+RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/opt/pnet
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

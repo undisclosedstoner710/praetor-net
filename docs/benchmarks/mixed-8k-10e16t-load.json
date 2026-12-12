@@ -1,0 +1,20 @@
+{
+  "protocol": "leonidamp",
+  "version": "PRAETOR-NET/1",
+  "clients_requested": 8000,
+  "clients_created": 8000,
+  "connected": 8000,
+  "welcomed": 8000,
+  "synced": 8000,
+  "saw_peers": 8000,
+  "total_snapshots": 8648237,
+  "total_inputs": 9559792,
+  "rtt_avg_ms": 830.1985,
+  "rtt_p95_ms": 919,
+  "snapshot_hz": 9.008580208333333,
+  "errors": 0,
+  "threads": 16,
+  "seconds": 120,
+  "rate_hz": 10,
+  "sync_radius_m": 3.0
+}

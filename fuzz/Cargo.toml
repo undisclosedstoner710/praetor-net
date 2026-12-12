@@ -1,0 +1,51 @@
+[package]
+name = "pnet-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: fuzzing needs nightly and libFuzzer, so this crate is
+# not a member of the main workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pnet-core = { path = "../crates/pnet-core" }
+
+[[bin]]
+name = "init_meta"
+path = "fuzz_targets/init_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_open"
+path = "fuzz_targets/packet_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input_frag"
+path = "fuzz_targets/input_frag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_token"
+path = "fuzz_targets/join_token.rs"
+test = false
+doc = false
+bench = false

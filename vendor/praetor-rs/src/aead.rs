@@ -40,17 +40,16 @@ impl SealKey {
         k_enc.copy_from_slice(&prk[32..64]);
         k_com.copy_from_slice(&prk[64..96]);
         prk.zeroize();
-        Ok(Self {
-            k_siv,
-            k_enc,
-            k_com,
-        })
+        Ok(Self { k_siv, k_enc, k_com })
     }
 
     fn prefix(&self, nonce: &[u8], aad: &[u8], pt: &[u8]) -> [u8; PREFIX_BYTES] {
         let alen = u64be(aad.len() as u64);
         let plen = u64be(pt.len() as u64);
-        let mac = hmac_sha256(&self.k_siv, &[LABEL_SIV, nonce, &alen, aad, &plen, pt]);
+        let mac = hmac_sha256(
+            &self.k_siv,
+            &[LABEL_SIV, nonce, &alen, aad, &plen, pt],
+        );
         let mut out = [0u8; PREFIX_BYTES];
         out.copy_from_slice(&mac[..PREFIX_BYTES]);
         out
@@ -71,13 +70,7 @@ impl SealKey {
         inner_aad.extend_from_slice(LABEL_AEAD);
         inner_aad.extend_from_slice(aad);
         let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&prefix[..12]),
-                Payload {
-                    msg: pt,
-                    aad: &inner_aad,
-                },
-            )
+            .encrypt(Nonce::from_slice(&prefix[..12]), Payload { msg: pt, aad: &inner_aad })
             .map_err(|_| Error::Auth)?;
 
         let tag = self.tag(nonce_bytes, &prefix, &ct, aad);
@@ -116,10 +109,7 @@ impl SealKey {
         let pt = cipher
             .decrypt(
                 Nonce::from_slice(&prefix[..12]),
-                Payload {
-                    msg: ct,
-                    aad: &inner_aad,
-                },
+                Payload { msg: ct, aad: &inner_aad },
             )
             .map_err(|_| Error::Auth)?;
 
@@ -132,12 +122,7 @@ impl SealKey {
 }
 
 /// Convenience for one-off sealing (key expansion each call).
-pub fn seal(
-    master: &[u8],
-    pt: &[u8],
-    aad: &[u8],
-    nonce: Option<[u8; NONCE_BYTES]>,
-) -> Result<Vec<u8>> {
+pub fn seal(master: &[u8], pt: &[u8], aad: &[u8], nonce: Option<[u8; NONCE_BYTES]>) -> Result<Vec<u8>> {
     SealKey::new(master)?.seal(pt, aad, nonce)
 }
 
@@ -146,10 +131,7 @@ pub fn open(master: &[u8], envelope: &[u8], aad: &[u8], deterministic: bool) -> 
 }
 
 /// Parse the SIV prefix for tests and tooling.
-pub fn envelope_parts(
-    envelope: &[u8],
-    deterministic: bool,
-) -> Result<(&[u8], &[u8], &[u8], &[u8])> {
+pub fn envelope_parts(envelope: &[u8], deterministic: bool) -> Result<(&[u8], &[u8], &[u8], &[u8])> {
     let head = if deterministic { 0 } else { NONCE_BYTES };
     if envelope.len() < head + PREFIX_BYTES + AEAD_TAG_BYTES + TAG_BYTES {
         return Err(Error::Truncated);

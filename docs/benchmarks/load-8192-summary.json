@@ -1,0 +1,93 @@
+{
+  "clients": 8192,
+  "seconds": 20,
+  "threads": 16,
+  "cases": {
+    "open": {
+      "runs": [
+        {
+          "handshake_p50_ms": 317,
+          "handshake_p95_ms": 377,
+          "handshake_max_ms": 404,
+          "handshake_avg_ms": 317.6221923828125,
+          "snapshot_hz": 17.57554931640625,
+          "snapshot_hz_p50": 17.6,
+          "rtt_avg_ms": 69.163818359375,
+          "rtt_p50_ms": 59,
+          "rtt_p95_ms": 127,
+          "welcomed": 8192,
+          "synced": 8192,
+          "errors": 0
+        },
+        {
+          "handshake_p50_ms": 385,
+          "handshake_p95_ms": 446,
+          "handshake_max_ms": 469,
+          "handshake_avg_ms": 374.7752685546875,
+          "snapshot_hz": 17.794781494140626,
+          "snapshot_hz_p50": 17.85,
+          "rtt_avg_ms": 70.5106201171875,
+          "rtt_p50_ms": 60,
+          "rtt_p95_ms": 128,
+          "welcomed": 8192,
+          "synced": 8192,
+          "errors": 0
+        }
+      ],
+      "mean": {
+        "handshake_avg_ms": 346.199,
+        "handshake_p50_ms": 351,
+        "handshake_p95_ms": 411.5,
+        "handshake_max_ms": 436.5,
+        "snapshot_hz": 17.685,
+        "snapshot_hz_p50": 17.725,
+        "rtt_avg_ms": 69.837,
+        "rtt_p50_ms": 59.5,
+        "rtt_p95_ms": 127.5
+      }
+    },
+    "token": {
+      "runs": [
+        {
+          "handshake_p50_ms": 848,
+          "handshake_p95_ms": 925,
+          "handshake_max_ms": 943,
+          "handshake_avg_ms": 857.8077392578125,
+          "snapshot_hz": 17.3394287109375,
+          "snapshot_hz_p50": 17.35,
+          "rtt_avg_ms": 57.046630859375,
+          "rtt_p50_ms": 51,
+          "rtt_p95_ms": 108,
+          "welcomed": 8192,
+          "synced": 8192,
+          "errors": 0
+        },
+        {
+          "handshake_p50_ms": 854,
+          "handshake_p95_ms": 948,
+          "handshake_max_ms": 969,
+          "handshake_avg_ms": 869.2142333984375,
+          "snapshot_hz": 17.389892578125,
+          "snapshot_hz_p50": 17.35,
+          "rtt_avg_ms": 71.6849365234375,
+          "rtt_p50_ms": 57,
+          "rtt_p95_ms": 133,
+          "welcomed": 8192,
+          "synced": 8192,
+          "errors": 0
+        }
+      ],
+      "mean": {
+        "handshake_avg_ms": 863.511,
+        "handshake_p50_ms": 851,
+        "handshake_p95_ms": 936.5,
+        "handshake_max_ms": 956,
+        "snapshot_hz": 17.365,
+        "snapshot_hz_p50": 17.35,
+        "rtt_avg_ms": 64.366,
+        "rtt_p50_ms": 54,
+        "rtt_p95_ms": 120.5
+      }
+    }
+  }
+}

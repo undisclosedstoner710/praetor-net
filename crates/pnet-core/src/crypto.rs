@@ -6,12 +6,20 @@
 //! ```text
 //! C -> S  PNET init:   magic(4) ver(1) type(1) rsv(2) nonceC(16)
 //!                      ephC X25519 pk(32) X-Wing ct(1120) nameLen(1)
-//!                      name(n) tokenLen(2) joinToken(t)
+//!                      name(n) tokenLen(2) joinToken(t) cookieLen(1)
+//!                      cookie(c)
+//! S -> C  PNET challenge: magic(4) ver(1) type(5) rsv(2) cookie(16)
+//!                      slot(8)
 //! S -> C  PNET accept: magic(4) ver(1) type(1) rsv(2) conn(4) nonceS(16)
 //!                      ephS X25519 pk(32) confirmS(32)
 //! C -> S  PNET confirm: magic(4) ver(1) type(1) rsv(2) confirmC(32)
 //! S -> C  PNET reject:  magic(4) ver(1) type(4) reason(1) rsv(2)
 //! ```
+//!
+//! The cookie is stateless: `HMAC(cookie_secret, address || port || time slot)`.
+//! The server sends a challenge before it allocates a pending slot, so a
+//! spoofed source address cannot occupy handshake state. A real client reads
+//! the cookie and sends its init again with the cookie appended.
 //!
 //! `ss1` is the X-Wing secret (ML-KEM-768 to the pinned server key plus
 //! X25519 against its static key), exactly the construction in
@@ -43,11 +51,15 @@ pub const SERVER_SK_LEN: usize = xwing::XWING_SK_BYTES; // 2432
 pub const XWING_CT_LEN: usize = xwing::XWING_CT_BYTES; // 1120
 
 pub const HS_MAGIC: [u8; 4] = *b"PNET";
-pub const HS_VERSION: u8 = 2;
+pub const HS_VERSION: u8 = 3;
 pub const HS_INIT: u8 = 1;
 pub const HS_ACCEPT: u8 = 2;
 pub const HS_CONFIRM: u8 = 3;
 pub const HS_REJECT: u8 = 4;
+pub const HS_CHALLENGE: u8 = 5;
+pub const COOKIE_LEN: usize = 16;
+pub const COOKIE_SLOT_SECS: u64 = 10;
+pub const HS_CHALLENGE_FIXED: usize = 4 + 1 + 1 + 2 + COOKIE_LEN + 8;
 
 /// magic + version + type + reserved + nonce + eph pk + KEM ct
 pub const HS_INIT_FIXED: usize = 4 + 1 + 1 + 2 + 16 + 32 + XWING_CT_LEN; // 1176
@@ -58,7 +70,8 @@ pub const HS_CONFIRM_FIXED: usize = 4 + 1 + 1 + 2 + 32; // 40
 pub const HS_REJECT_FIXED: usize = 8; // 8
 pub const HS_INIT_META_LEN: usize = 1 + 2;
 pub const MAX_NAME: usize = 32;
-pub const MAX_INIT_LEN: usize = HS_INIT_FIXED + HS_INIT_META_LEN + MAX_NAME + join::TOKEN_MAX_LEN;
+pub const MAX_INIT_LEN: usize =
+    HS_INIT_FIXED + HS_INIT_META_LEN + MAX_NAME + join::TOKEN_MAX_LEN + 1 + COOKIE_LEN;
 
 pub const REJECT_BAD_TOKEN: u8 = 1;
 pub const REJECT_EXPIRED_TOKEN: u8 = 2;
@@ -67,6 +80,83 @@ pub const REJECT_NAME_MISMATCH: u8 = 3;
 pub struct InitMeta<'a> {
     pub name: &'a str,
     pub token: &'a [u8],
+    /// Empty on the first init. A stateless challenge fills it.
+    pub cookie: &'a [u8],
+}
+
+/// Truncated HMAC over the source address, port and time slot.
+fn cookie_mac(secret: &[u8; 32], addr: std::net::SocketAddr, slot: u64) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC accepts any key");
+    mac.update(b"PRAETOR/1/cookie");
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            mac.update(&[4]);
+            mac.update(&ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            mac.update(&[6]);
+            mac.update(&ip.octets());
+        }
+    }
+    mac.update(&addr.port().to_le_bytes());
+    mac.update(&slot.to_le_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+pub fn cookie_for(
+    secret: &[u8; 32],
+    addr: std::net::SocketAddr,
+    now_unix: u64,
+) -> [u8; COOKIE_LEN] {
+    let mac = cookie_mac(secret, addr, now_unix / COOKIE_SLOT_SECS);
+    mac[..COOKIE_LEN].try_into().expect("length is fixed")
+}
+
+/// Accept the current and previous slot, so a cookie that crosses a slot
+/// boundary between challenge and init still works.
+pub fn verify_cookie(
+    secret: &[u8; 32],
+    cookie: &[u8],
+    addr: std::net::SocketAddr,
+    now_unix: u64,
+) -> bool {
+    if cookie.len() != COOKIE_LEN {
+        return false;
+    }
+    let slot = now_unix / COOKIE_SLOT_SECS;
+    let current = cookie_for(secret, addr, now_unix);
+    if ct_eq(cookie, &current) {
+        return true;
+    }
+    let previous = cookie_mac(secret, addr, slot.wrapping_sub(1));
+    ct_eq(cookie, &previous[..COOKIE_LEN])
+}
+
+/// Stateless challenge. It carries no server state, so a spoofed init only
+/// causes one HMAC and one send to the claimed source.
+pub fn cookie_challenge(
+    secret: &[u8; 32],
+    addr: std::net::SocketAddr,
+    now_unix: u64,
+) -> [u8; HS_CHALLENGE_FIXED] {
+    let mut out = [0u8; HS_CHALLENGE_FIXED];
+    out[..4].copy_from_slice(&HS_MAGIC);
+    out[4] = HS_VERSION;
+    out[5] = HS_CHALLENGE;
+    out[8..8 + COOKIE_LEN].copy_from_slice(&cookie_for(secret, addr, now_unix));
+    out[8 + COOKIE_LEN..].copy_from_slice(&(now_unix / COOKIE_SLOT_SECS).to_le_bytes());
+    out
+}
+
+pub fn parse_cookie_challenge(data: &[u8]) -> Option<[u8; COOKIE_LEN]> {
+    if data.len() != HS_CHALLENGE_FIXED
+        || &data[..4] != HS_MAGIC.as_slice()
+        || data[4] != HS_VERSION
+        || data[5] != HS_CHALLENGE
+    {
+        return None;
+    }
+    data[8..8 + COOKIE_LEN].try_into().ok()
 }
 
 const LABEL_SS: &[u8] = b"PRAETOR-NET/1";
@@ -90,6 +180,7 @@ impl std::fmt::Debug for SessionKeys {
 
 pub struct ClientHandshake {
     init: Vec<u8>,
+    base_len: usize,
     eph_secret: [u8; 32],
     ss1: [u8; 32],
     nonce_c: [u8; 16],
@@ -98,6 +189,15 @@ pub struct ClientHandshake {
 impl ClientHandshake {
     pub fn init(&self) -> &[u8] {
         &self.init
+    }
+
+    /// Append the cookie from a stateless challenge. The KEM ciphertext and
+    /// nonce stay the same; only the trailing cookie field changes.
+    pub fn set_cookie(&mut self, cookie: [u8; COOKIE_LEN]) {
+        // Drop the empty trailing cookie field, then write the real one.
+        self.init.truncate(self.base_len - 1);
+        self.init.push(COOKIE_LEN as u8);
+        self.init.extend_from_slice(&cookie);
     }
 }
 
@@ -271,11 +371,15 @@ pub fn client_init_with_token(
     init.extend_from_slice(name.as_bytes());
     init.extend_from_slice(&(token.len() as u16).to_le_bytes());
     init.extend_from_slice(&token);
-    if init.len() != HS_INIT_FIXED + HS_INIT_META_LEN + name.len() + token.len() {
+    // The first init has no cookie. A challenge replaces this empty field.
+    init.push(0);
+    if init.len() != HS_INIT_FIXED + HS_INIT_META_LEN + name.len() + token.len() + 1 {
         bail!("handshake init length mismatch");
     }
+    let base_len = init.len();
     Ok(ClientHandshake {
         init,
+        base_len,
         eph_secret: eph_secret.to_bytes(),
         ss1,
         nonce_c,
@@ -365,14 +469,24 @@ pub fn init_meta(init: &[u8]) -> Result<InitMeta<'_>> {
         bail!("bad join token length");
     }
     let token_start = token_len_at + 2;
-    if token_start + token_len != init.len() {
-        bail!("bad init token length");
+    let cookie_len_at = token_start + token_len;
+    if cookie_len_at + 1 > init.len() {
+        bail!("bad init cookie length");
+    }
+    let cookie_len = init[cookie_len_at] as usize;
+    if cookie_len != 0 && cookie_len != COOKIE_LEN {
+        bail!("bad init cookie length");
+    }
+    let cookie_start = cookie_len_at + 1;
+    if cookie_start + cookie_len != init.len() {
+        bail!("bad init cookie length");
     }
     let name = std::str::from_utf8(&init[name_start..token_len_at])
         .map_err(|_| anyhow!("name is not UTF-8"))?;
     Ok(InitMeta {
         name,
-        token: &init[token_start..],
+        token: &init[token_start..cookie_len_at],
+        cookie: &init[cookie_start..],
     })
 }
 
@@ -562,6 +676,63 @@ mod tests {
             verify_init_token(client.init(), &join_pk, 1_700_000_000),
             Err(REJECT_BAD_TOKEN)
         );
+    }
+
+    #[test]
+    fn cookie_is_bound_to_address_and_time() {
+        let secret = [4u8; 32];
+        let addr: std::net::SocketAddr = "203.0.113.7:40000".parse().unwrap();
+        let other: std::net::SocketAddr = "203.0.113.7:40001".parse().unwrap();
+        let now = 1_700_000_000;
+        let cookie = cookie_for(&secret, addr, now);
+        assert!(verify_cookie(&secret, &cookie, addr, now));
+        assert!(verify_cookie(
+            &secret,
+            &cookie,
+            addr,
+            now + COOKIE_SLOT_SECS - 1
+        ));
+        assert!(verify_cookie(
+            &secret,
+            &cookie,
+            addr,
+            now + COOKIE_SLOT_SECS
+        ));
+        assert!(!verify_cookie(&secret, &cookie, other, now));
+        assert!(!verify_cookie(
+            &secret,
+            &cookie,
+            addr,
+            now + 2 * COOKIE_SLOT_SECS
+        ));
+        assert!(!verify_cookie(&[5u8; 32], &cookie, addr, now));
+    }
+
+    #[test]
+    fn challenge_roundtrip_and_init_cookie() {
+        let (pk, sk) = xwing::keygen();
+        let mut client = client_init(&pk, "V").unwrap();
+        let before = client.init().len();
+        let addr: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let secret = [8u8; 32];
+        let challenge = cookie_challenge(&secret, addr, 1_700_000_000);
+        let cookie = parse_cookie_challenge(&challenge).unwrap();
+        assert!(verify_cookie(&secret, &cookie, addr, 1_700_000_001));
+        client.set_cookie(cookie);
+        assert_eq!(client.init().len(), before + COOKIE_LEN);
+        let meta = init_meta(client.init()).unwrap();
+        assert_eq!(meta.cookie, &cookie[..]);
+        let server = server_accept(&sk, client.init(), 3).unwrap();
+        let (_, confirm, _) = client_finish(&client, server.accept()).unwrap();
+        assert!(server.verify_confirm(&confirm));
+    }
+
+    #[test]
+    fn init_without_cookie_parses_and_has_an_empty_field() {
+        let (pk, _) = xwing::keygen();
+        let client = client_init(&pk, "V").unwrap();
+        let meta = init_meta(client.init()).unwrap();
+        assert!(meta.cookie.is_empty());
     }
 
     #[test]

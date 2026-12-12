@@ -179,7 +179,9 @@ pub fn client_finish(state: &mut ClientState, reply: &[u8]) -> Result<([u8; 32],
     let confirm_s = &reply[XWING_CT_BYTES + 32..];
 
     let mut client_pk_x = [0u8; 32];
-    client_pk_x.copy_from_slice(&state.eph_public[xwing::XWING_X25519_PK_OFFSET..][..32]);
+    client_pk_x.copy_from_slice(
+        &state.eph_public[xwing::XWING_X25519_PK_OFFSET..][..32],
+    );
     let ss2 = xwing::decapsulate_with_pk(ct2, &state.eph_secret, &client_pk_x)?;
     let mut transcript = Vec::with_capacity(state.first.len() + ct2.len() + 32);
     transcript.extend_from_slice(&state.first);
@@ -209,12 +211,7 @@ pub fn client_finish(state: &mut ClientState, reply: &[u8]) -> Result<([u8; 32],
     state.s2c = s2c;
     Ok((
         confirm_c,
-        Session {
-            role: Role::Client,
-            send_chain: c2s,
-            recv_chain: s2c,
-            session_id,
-        },
+        Session { role: Role::Client, send_chain: c2s, recv_chain: s2c, session_id },
     ))
 }
 
@@ -225,10 +222,7 @@ pub fn server_finish(state: &mut ServerState, confirm: &[u8]) -> Result<Session>
     if confirm.len() != HS_CONFIRM_BYTES {
         return Err(Error::Malformed);
     }
-    let expect = hmac_sha256(
-        &state.confirm_key,
-        &[LABEL_CONFIRM_C, &state.transcript_hash],
-    );
+    let expect = hmac_sha256(&state.confirm_key, &[LABEL_CONFIRM_C, &state.transcript_hash]);
     if !ct_eq(confirm, &expect) {
         return Err(Error::Auth);
     }

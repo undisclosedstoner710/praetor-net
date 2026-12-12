@@ -1,0 +1,27 @@
+{
+  "source": "journald status lines from the live official shard; no final server report",
+  "run_date": "2026-12-11",
+  "server_start_utc": "2026-12-11T23:32:20Z",
+  "load_end_utc": "2026-12-11T23:35:12Z",
+  "status_window": {
+    "from_uptime_ms": 86356,
+    "to_uptime_ms": 169075,
+    "seconds": 82.719
+  },
+  "sessions_peak": 2000,
+  "sessions_at_window_end": 2000,
+  "handshakes": 2000,
+  "join_rejected": 0,
+  "snapshots_sent_window": 546919,
+  "snapshot_hz_per_client_window": 3.306,
+  "snapshot_hz_target_avg": 16.66,
+  "flow_loss_pct_avg": 8.38,
+  "flow_cwnd_bytes_avg": 2985.6,
+  "flow_rtt_ms_avg": 282.3,
+  "mbps_in_lifetime_avg": 22.14,
+  "mbps_out_lifetime_avg": 137.21,
+  "max_snapshot_pass_ms": 133,
+  "max_loop_lag_ms": 195,
+  "total_snapshots_sent": 817651,
+  "note": "flow_rate_hz_avg is the per-session target, not delivered snapshots; snapshot_hz_per_client_window is derived from the snapshots counter."
+}

@@ -11,12 +11,17 @@
 pub mod client;
 pub mod crypto;
 pub mod flow;
+pub mod game_backend;
 pub mod game_protocol;
+pub mod handoff;
+pub mod handoff_transport;
 pub mod join;
+pub mod metrics;
 pub mod npcs;
 pub mod packet;
 pub mod proto;
 pub mod proto8;
+pub mod rendezvous;
 pub mod server;
 pub mod session;
 pub mod vehicles;

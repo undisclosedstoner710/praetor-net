@@ -3,6 +3,7 @@ members = [
     "crates/pnet-core",
     "crates/pnet-server",
     "crates/pnet-load",
+    "crates/pnet-mcp",
 ]
 resolver = "2"
 

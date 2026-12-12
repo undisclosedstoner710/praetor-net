@@ -1,26 +1,35 @@
-//! Authenticated datagram records.
+//! Authenticated datagram records with in-place rekeying.
 //!
-//! Cleartext header (17 bytes, used as AEAD associated data):
+//! Cleartext header (21 bytes, used as AEAD associated data):
 //!
 //! ```text
-//! 0   type     0x10 data, 0x11 reliable data, 0x12 reliable ack
+//! 0   type     0x10 data, 0x11 reliable data, 0x12 reliable ack,
+//!              0x14 path challenge, 0x15 path response
 //! 1   conn     u32 LE session id
-//! 5   seq      u32 LE monotonic per sender
-//! 9   ack      u32 LE highest received peer sequence
-//! 13  ack_bits u32 LE 1 = ack-1-i was received
-//! 17  ciphertext || 16-byte Poly1305 tag
+//! 5   epoch    u32 LE key epoch, starts at 0
+//! 9   seq      u32 LE monotonic per sender within the epoch
+//! 13  ack      u32 LE highest received peer sequence
+//! 17  ack_bits u32 LE 1 = ack-1-i was received
+//! 21  ciphertext || 16-byte Poly1305 tag
 //! ```
 //!
-//! Nonce = direction (u32 LE) || sequence (u64 LE). A key is unique per
-//! direction per session and the sequence never repeats, so a nonce is never
-//! reused. There is no nonce or length field on the wire: 33 bytes of total
-//! overhead instead of PSEAL's 80 per fixed 1024-byte cell.
+//! Nonce = direction (u32 LE) || epoch (u32 LE) || sequence (u32 LE). A rekey
+//! moves both keys and nonces to a new epoch, so a sequence reset cannot reuse
+//! a nonce. The next key is `HMAC-SHA256(current_key, label || next_epoch)`.
+//! The chain is one-way: a later key does not recover an earlier one. A
+//! receiver keeps a short window of old epochs for reordered records; records
+//! from an epoch outside that window are rejected before decryption.
+//!
+//! There is no nonce or length field on the wire. The 37-byte overhead keeps
+//! one snapshot inside a 1,200-byte datagram.
 
 use anyhow::{bail, Result};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
-pub const HDR: usize = 17;
+pub const HDR: usize = 21;
 pub const TAG: usize = 16;
 pub const OVERHEAD: usize = HDR + TAG;
 /// Safe datagram payload for a 1500-byte path, with IPv6's 1280 minimum in
@@ -31,15 +40,29 @@ pub const MAX_PLAIN: usize = MAX_DATAGRAM - OVERHEAD;
 pub const TYPE_DATA: u8 = 0x10;
 pub const TYPE_REL: u8 = 0x11;
 pub const TYPE_REL_ACK: u8 = 0x12;
+/// Proves that a new source address can receive before the server switches.
+pub const TYPE_PATH_CHALLENGE: u8 = 0x14;
+pub const TYPE_PATH_RESPONSE: u8 = 0x15;
+
+/// A sender rotates its key before the sequence can wrap.
+pub const DEFAULT_REKEY_RECORDS: u32 = 1 << 24;
+/// How far ahead of the current epoch a record may jump. A receiver derives
+/// each skipped key, so an unbounded jump would be CPU work for one datagram.
+pub const MAX_EPOCH_JUMP: u32 = 64;
+/// Old epochs kept for reordered records after a rekey.
+pub const KEEP_EPOCHS: usize = 4;
 
 /// Nonce direction domain. A session has one key per direction.
 pub const DIR_C2S: u32 = 1;
 pub const DIR_S2C: u32 = 2;
 
+const LABEL_REKEY: &[u8] = b"PRAETOR/1/rekey";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub ty: u8,
     pub conn: u32,
+    pub epoch: u32,
     pub seq: u32,
     pub ack: u32,
     pub ack_bits: u32,
@@ -50,9 +73,10 @@ impl Header {
         let mut out = [0u8; HDR];
         out[0] = self.ty;
         out[1..5].copy_from_slice(&self.conn.to_le_bytes());
-        out[5..9].copy_from_slice(&self.seq.to_le_bytes());
-        out[9..13].copy_from_slice(&self.ack.to_le_bytes());
-        out[13..17].copy_from_slice(&self.ack_bits.to_le_bytes());
+        out[5..9].copy_from_slice(&self.epoch.to_le_bytes());
+        out[9..13].copy_from_slice(&self.seq.to_le_bytes());
+        out[13..17].copy_from_slice(&self.ack.to_le_bytes());
+        out[17..21].copy_from_slice(&self.ack_bits.to_le_bytes());
         out
     }
 
@@ -63,34 +87,77 @@ impl Header {
         Some(Header {
             ty: buf[0],
             conn: u32::from_le_bytes(buf[1..5].try_into().ok()?),
-            seq: u32::from_le_bytes(buf[5..9].try_into().ok()?),
-            ack: u32::from_le_bytes(buf[9..13].try_into().ok()?),
-            ack_bits: u32::from_le_bytes(buf[13..17].try_into().ok()?),
+            epoch: u32::from_le_bytes(buf[5..9].try_into().ok()?),
+            seq: u32::from_le_bytes(buf[9..13].try_into().ok()?),
+            ack: u32::from_le_bytes(buf[13..17].try_into().ok()?),
+            ack_bits: u32::from_le_bytes(buf[17..21].try_into().ok()?),
         })
     }
+}
+
+fn rekey_hmac(key: &[u8; 32], epoch: u32) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(LABEL_REKEY);
+    mac.update(&epoch.to_le_bytes());
+    mac.finalize().into_bytes().into()
 }
 
 /// Sending half. Keeps its own reusable buffer so a 20 Hz snapshot send does
 /// not allocate for every player.
 pub struct TxKey {
     cipher: ChaCha20Poly1305,
+    key: [u8; 32],
+    epoch: u32,
     seq: u32,
     dir: u32,
+    rekey_after: u32,
     buf: Vec<u8>,
 }
 
 impl TxKey {
     pub fn new(key: &[u8; 32], dir: u32) -> Self {
+        Self::with_rekey_after(key, dir, DEFAULT_REKEY_RECORDS)
+    }
+
+    /// Test and tuning hook: rotate after `records` records in one epoch.
+    pub fn with_rekey_after(key: &[u8; 32], dir: u32, records: u32) -> Self {
         Self {
             cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
+            key: *key,
+            epoch: 0,
             seq: 0,
             dir,
+            rekey_after: records.max(1),
             buf: Vec::with_capacity(MAX_DATAGRAM),
         }
     }
 
     pub fn next_seq(&self) -> u32 {
         self.seq
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn rekey_after(&self) -> u32 {
+        self.rekey_after
+    }
+
+    pub fn records_left(&self) -> u32 {
+        self.rekey_after.saturating_sub(self.seq)
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        if self.epoch == u32::MAX {
+            bail!("packet key epoch is exhausted; the session must reconnect");
+        }
+        let next = self.epoch + 1;
+        self.key = rekey_hmac(&self.key, next);
+        self.cipher = ChaCha20Poly1305::new_from_slice(&self.key).expect("32-byte key");
+        self.epoch = next;
+        self.seq = 0;
+        Ok(())
     }
 
     /// Encrypt one record. `plain` must fit in [`MAX_PLAIN`].
@@ -105,14 +172,15 @@ impl TxKey {
         if plain.len() > MAX_PLAIN {
             bail!("payload {} exceeds {} bytes", plain.len(), MAX_PLAIN);
         }
-        // Never wrap the sequence: seq 0 after 2^32 records would reuse the
-        // nonce under the same key. The caller must reconnect after this.
-        if self.seq == u32::MAX {
-            bail!("packet key exhausted; the session must reconnect");
+        // Rekey before the sequence space runs out. The header carries the
+        // epoch, so a lost snapshot cannot desynchronise the key schedule.
+        if self.seq >= self.rekey_after {
+            self.rotate()?;
         }
         let header = Header {
             ty,
             conn,
+            epoch: self.epoch,
             seq: self.seq,
             ack,
             ack_bits,
@@ -124,7 +192,7 @@ impl TxKey {
         let tag = self
             .cipher
             .encrypt_in_place_detached(
-                Nonce::from_slice(&nonce(self.dir, self.seq)),
+                Nonce::from_slice(&nonce(self.dir, self.epoch, self.seq)),
                 &header,
                 &mut self.buf[HDR..],
             )
@@ -135,27 +203,15 @@ impl TxKey {
     }
 }
 
-/// Receiving half. Rejects replays and records the ack bitmap for replies.
-pub struct RxKey {
-    cipher: ChaCha20Poly1305,
-    dir: u32,
+#[derive(Clone, Copy, Default)]
+struct Window {
     highest: u32,
     bits: u32,
     started: bool,
 }
 
-impl RxKey {
-    pub fn new(key: &[u8; 32], dir: u32) -> Self {
-        Self {
-            cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
-            dir,
-            highest: 0,
-            bits: 0,
-            started: false,
-        }
-    }
-
-    pub fn ack(&self) -> (u32, u32) {
+impl Window {
+    fn ack(&self) -> (u32, u32) {
         if !self.started {
             // No packet has been received yet. MAX means "no ACK" and stops
             // the server from treating a fresh session as having acked seq 0.
@@ -201,6 +257,71 @@ impl RxKey {
             self.bits |= 1u32 << bit;
         }
     }
+}
+
+struct PreviousKey {
+    epoch: u32,
+    cipher: ChaCha20Poly1305,
+    window: Window,
+}
+
+/// Receiving half. Rejects replays and records encrypted under an epoch that
+/// is too old to matter. A future epoch is derived forward from the chain.
+pub struct RxKey {
+    cipher: ChaCha20Poly1305,
+    key: [u8; 32],
+    dir: u32,
+    epoch: u32,
+    window: Window,
+    previous: std::collections::VecDeque<PreviousKey>,
+}
+
+impl RxKey {
+    pub fn new(key: &[u8; 32], dir: u32) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
+            key: *key,
+            dir,
+            epoch: 0,
+            window: Window::default(),
+            previous: std::collections::VecDeque::with_capacity(KEEP_EPOCHS),
+        }
+    }
+
+    pub fn ack(&self) -> (u32, u32) {
+        self.window.ack()
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    fn advance_to(&mut self, epoch: u32) -> bool {
+        if epoch <= self.epoch {
+            return true;
+        }
+        if epoch - self.epoch > MAX_EPOCH_JUMP {
+            return false;
+        }
+        while self.epoch < epoch {
+            let next = self.epoch + 1;
+            let key = rekey_hmac(&self.key, next);
+            let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
+            let old_cipher = std::mem::replace(&mut self.cipher, cipher);
+            let old_window = std::mem::take(&mut self.window);
+            self.previous.push_back(PreviousKey {
+                epoch: self.epoch,
+                cipher: old_cipher,
+                window: old_window,
+            });
+            self.key = key;
+            self.epoch = next;
+        }
+        while self.previous.len() > KEEP_EPOCHS {
+            self.previous.pop_front();
+        }
+        true
+    }
 
     /// Decrypt a record in place. The header is returned, and `buf[..plain_len]`
     /// holds the plaintext after the call.
@@ -209,31 +330,52 @@ impl RxKey {
             return None;
         }
         let header = Header::decode(buf)?;
-        if !self.candidate(header.seq) {
+        if !self.advance_to(header.epoch) {
             return None;
         }
-        let mut aad = [0u8; HDR];
-        aad.copy_from_slice(&buf[..HDR]);
-        let plain_len = buf.len() - OVERHEAD;
-        let mut tag_bytes = [0u8; TAG];
-        tag_bytes.copy_from_slice(&buf[buf.len() - TAG..]);
-        self.cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&nonce(self.dir, header.seq)),
-                &aad,
-                &mut buf[HDR..HDR + plain_len],
-                Tag::from_slice(&tag_bytes),
-            )
-            .ok()?;
-        self.commit(header.seq);
+        if header.epoch == self.epoch {
+            if !self.window.candidate(header.seq) {
+                return None;
+            }
+            let plain_len = decrypt(&self.cipher, self.dir, &header, buf)?;
+            self.window.commit(header.seq);
+            return Some((header, plain_len));
+        }
+        let previous = self
+            .previous
+            .iter_mut()
+            .find(|previous| previous.epoch == header.epoch)?;
+        if !previous.window.candidate(header.seq) {
+            return None;
+        }
+        let plain_len = decrypt(&previous.cipher, self.dir, &header, buf)?;
+        previous.window.commit(header.seq);
         Some((header, plain_len))
     }
 }
 
-fn nonce(dir: u32, seq: u32) -> [u8; 12] {
+fn decrypt(cipher: &ChaCha20Poly1305, dir: u32, header: &Header, buf: &mut [u8]) -> Option<usize> {
+    let mut aad = [0u8; HDR];
+    aad.copy_from_slice(&buf[..HDR]);
+    let plain_len = buf.len() - OVERHEAD;
+    let mut tag_bytes = [0u8; TAG];
+    tag_bytes.copy_from_slice(&buf[buf.len() - TAG..]);
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&nonce(dir, header.epoch, header.seq)),
+            &aad,
+            &mut buf[HDR..HDR + plain_len],
+            Tag::from_slice(&tag_bytes),
+        )
+        .ok()?;
+    Some(plain_len)
+}
+
+fn nonce(dir: u32, epoch: u32, seq: u32) -> [u8; 12] {
     let mut out = [0u8; 12];
     out[..4].copy_from_slice(&dir.to_le_bytes());
-    out[4..].copy_from_slice(&(seq as u64).to_le_bytes());
+    out[4..8].copy_from_slice(&epoch.to_le_bytes());
+    out[8..].copy_from_slice(&seq.to_le_bytes());
     out
 }
 
@@ -310,16 +452,111 @@ mod tests {
     }
 
     #[test]
-    fn header_is_17_bytes() {
+    fn header_is_21_bytes() {
         let h = Header {
             ty: 1,
             conn: 2,
-            seq: 3,
-            ack: 4,
-            ack_bits: 5,
+            epoch: 3,
+            seq: 4,
+            ack: 5,
+            ack_bits: 6,
         };
         let bytes = h.encode();
         assert_eq!(bytes.len(), HDR);
         assert_eq!(Header::decode(&bytes), Some(h));
+    }
+
+    #[test]
+    fn rekey_rotates_before_the_sequence_wraps() {
+        let key = [9u8; 32];
+        let mut tx = TxKey::with_rekey_after(&key, DIR_C2S, 4);
+        let mut rx = RxKey::new(&key, DIR_C2S);
+        for i in 0..12u32 {
+            let packet = tx
+                .seal(TYPE_DATA, 7, 0, 0, &i.to_le_bytes())
+                .unwrap()
+                .to_vec();
+            assert_eq!(Header::decode(&packet).unwrap().epoch, i / 4);
+            let mut buf = packet;
+            assert!(rx.open(&mut buf).is_some(), "record {i}");
+        }
+        assert_eq!(tx.epoch(), 2);
+        assert_eq!(rx.epoch(), 2);
+    }
+
+    #[test]
+    fn old_epoch_records_are_kept_for_the_overlap_then_rejected() {
+        let key = [3u8; 32];
+        let mut tx = TxKey::with_rekey_after(&key, DIR_C2S, 2);
+        let mut rx = RxKey::new(&key, DIR_C2S);
+        let mut stale = Vec::new();
+        for i in 0..12u32 {
+            let packet = tx
+                .seal(TYPE_DATA, 1, 0, 0, &i.to_le_bytes())
+                .unwrap()
+                .to_vec();
+            if i == 0 {
+                stale.push(packet.clone());
+            }
+            if i == 8 {
+                stale.push(packet.clone());
+            }
+            let mut buf = packet;
+            assert!(rx.open(&mut buf).is_some(), "record {i}");
+        }
+        assert_eq!(rx.epoch(), 5);
+        // Epoch 0 is more than KEEP_EPOCHS behind and must be dropped.
+        let mut old = stale[0].clone();
+        assert!(rx.open(&mut old).is_none());
+        // Epoch 4 (one behind) is still in the overlap window. It was already
+        // received, so the replay window is what rejects it.
+        let mut recent = stale[1].clone();
+        assert!(rx.open(&mut recent).is_none());
+    }
+
+    #[test]
+    fn a_lost_keyframe_does_not_break_the_chain() {
+        let key = [5u8; 32];
+        let mut tx = TxKey::with_rekey_after(&key, DIR_S2C, 2);
+        let mut rx = RxKey::new(&key, DIR_S2C);
+        let first = tx.seal(TYPE_DATA, 1, 0, 0, b"a").unwrap().to_vec();
+        let mut first = first;
+        assert!(rx.open(&mut first).is_some());
+        // Every record in epochs 1..5 is lost. The next record names epoch 5
+        // and the receiver derives the chain on demand.
+        for _ in 0..10 {
+            let _ = tx.seal(TYPE_DATA, 1, 0, 0, b"lost").unwrap();
+        }
+        let later = tx.seal(TYPE_DATA, 1, 0, 0, b"b").unwrap().to_vec();
+        assert_eq!(Header::decode(&later).unwrap().epoch, 5);
+        let mut buf = later;
+        assert!(rx.open(&mut buf).is_some());
+        assert_eq!(rx.epoch(), 5);
+        // A record from the first epoch is outside the overlap window now.
+        let mut old = first;
+        assert!(rx.open(&mut old).is_none());
+    }
+
+    #[test]
+    fn an_epoch_too_far_ahead_is_rejected_without_derivation() {
+        let key = [1u8; 32];
+        let mut tx = TxKey::new(&key, DIR_S2C);
+        let mut packet = tx.seal(TYPE_DATA, 1, 0, 0, b"x").unwrap().to_vec();
+        packet[5..9].copy_from_slice(&(MAX_EPOCH_JUMP + 1).to_le_bytes());
+        let mut rx = RxKey::new(&key, DIR_S2C);
+        assert!(rx.open(&mut packet).is_none());
+        assert_eq!(rx.epoch(), 0);
+    }
+
+    #[test]
+    fn sequence_reset_in_a_new_epoch_is_a_new_nonce() {
+        let key = [2u8; 32];
+        let mut tx = TxKey::with_rekey_after(&key, DIR_C2S, 1);
+        let a = tx.seal(TYPE_DATA, 1, 0, 0, b"a").unwrap().to_vec();
+        let b = tx.seal(TYPE_DATA, 1, 0, 0, b"b").unwrap().to_vec();
+        let (ha, hb) = (Header::decode(&a).unwrap(), Header::decode(&b).unwrap());
+        assert_eq!((ha.epoch, ha.seq), (0, 0));
+        assert_eq!((hb.epoch, hb.seq), (1, 0));
+        assert_ne!(ha.epoch, hb.epoch);
     }
 }

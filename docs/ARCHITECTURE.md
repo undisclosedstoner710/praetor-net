@@ -43,27 +43,37 @@ a snapshot pass wait in the kernel receive buffer (16 MB).
   the high bits are a per-run salt, so a forged id that misses the salt is
   dropped before any table access.
 * A packet is accepted only if the authenticated header's `conn_id` matches the
-  slot and the source address matches the session.
+  slot. The authenticated source address must match the session, unless the
+  packet is the first one from a new path; that path must echo a challenge
+  before the session switches.
 * Sessions are evicted after 20 s without a valid packet.
 
 ## Handshake
 
-1. Client sends a 1,176-byte init plus its name and an optional signed join
-   token: KEM ciphertext, X25519 ephemeral key, client nonce.
-2. The packet thread charges the attempt to the per-IP budget, then, if the
-   shard has a join public key, verifies the Ed25519 signature, expiry and
-   optional name binding before it allocates a slot. A bad token gets an 8-byte
-   reject and no KEM work.
-3. A worker runs ML-KEM decapsulation, generates the server ephemeral key,
-   derives 96 bytes with HKDF-SHA256, and returns an 92-byte accept plus the
+1. Client sends its init with an empty cookie: KEM ciphertext, X25519 ephemeral
+   key, client nonce, name and an optional signed join token.
+2. The packet thread answers a missing or stale cookie with a 32-byte stateless
+   challenge, `HMAC(cookie_secret, address || port || time_slot)`. No slot, queue
+   entry or pending map entry exists yet. The client appends the cookie to the
+   same init and retries. A cookie-bearing init from a spoofed source cannot pass
+   this check, so it fills no pending slot.
+3. The packet thread charges the attempt to the per-IP budget, then, if the
+   shard has a join public key, queues the init for Ed25519 verification on a
+   worker pool. The queue holds up to 8,192 in-flight checks; a full queue
+   drops the init and the client retries after 250 ms. A retried init is ignored
+   while its check is in flight. A bad token gets an 8-byte reject and no KEM
+   work. A valid result returns to the packet thread, which allocates a slot
+   and queues the ML-KEM job.
+4. A worker runs ML-KEM decapsulation, generates the server ephemeral key,
+   derives 96 bytes with HKDF-SHA256, and returns a 92-byte accept plus the
    confirm key. The accept carries the assigned connection id.
-4. The client verifies the server confirmation, sends a 40-byte confirm, and
+5. The client verifies the server confirmation, sends a 40-byte confirm, and
    immediately sends its first reliable message (a Welcome request in
    protocol-8 mode) or waits for the compact Welcome.
-5. The server creates the session only after the client confirmation verifies.
+6. The server creates the session only after the client confirmation verifies.
 
-The packet thread never does a KEM operation. The pending map is capped at the
-free slot count, and a per-IP token bucket limits init attempts. Join tokens are
+The packet thread never does a KEM or signature operation. The pending map is
+capped at the free slot count, and a per-IP token bucket limits init attempts. Join tokens are
 bearer credentials: they prove that the issuer signed the token, not that the
 holder is its named subject. Use short lifetimes on a public shard.
 
@@ -90,8 +100,15 @@ holder is its named subject. Use short lifetimes on a public shard.
   x/y ground and z height; `proto8` converts at the boundary in both directions.
 * **Compact snapshot:** 26 bytes of header plus 11 bytes per player.
 * **Game snapshot:** the bincode `ServerMessage::Snapshot`, including
-  names, ids and the world block, split into unreliable fragments above 1,167
+  names, ids and the world block, split into unreliable fragments above 1,163
   bytes.
+* **Delta snapshot:** a client that sets the capability bit receives a delta
+  against its last applied tick, with an absolute own position and a dirty
+  field mask per entity. A missed baseline makes the client send a NACK and the
+  next frame is a full keyframe. A keyframe is sent every 40 frames anyway.
+* **Optional compression:** the server may wrap a full or delta frame in a
+  small RLE stream, and only when the packed frame is smaller. The client opts
+  in with an input flag; a client that never sets it receives raw frames.
 
 ## Reliable channel
 
@@ -121,6 +138,68 @@ controller lives in `flow.rs`; `Session` owns one instance.
 let the 8,192-client test run at 5% loss and 30 ms jitter with all clients
 synced and zero client errors.
 
+## Rekey
+
+The record header carries a 32-bit key epoch. The next key is
+`HMAC-SHA256(current, label || next_epoch)`, so both sides derive the same
+chain without a handshake. A sender rotates before 2^24 records by default
+(`rekey_records` in `ServerConfig`), resets its sequence and keeps the epoch in
+every header. A receiver derives forward on demand, keeps four old epochs for
+reordered records and rejects an epoch more than 64 ahead. A lost record cannot
+desynchronise the schedule. The chain is one-way, so a later key does not reveal
+an earlier one.
+
+## Path validation and migration
+
+A session keeps its validated source address. When a valid record arrives from
+a new address, the server sends an encrypted path challenge with a random
+nonce to that address and does not process the record. The peer echoes the
+nonce on the new path; only then does `session.addr` change. The old address
+stays authoritative during the exchange, so an off-path attacker cannot steal
+the session. A record from the old path after the switch starts a fresh
+challenge. The client can call `Client::rebind()` to move its local socket
+without a new handshake.
+
+## Shard handoff and rendezvous
+
+`pnet_core::handoff` defines a signed export ticket and a two-sided state
+machine. The source keeps authority while the ticket is prepared. The target
+verifies the source signature, its own shard id, the lifetime and the entity
+fields, then stages the entity. Only `commit` moves authority; `abort` leaves
+the source authoritative and a duplicate import fails.
+
+`pnet_core::handoff_transport` carries the state machine over a short TCP
+control connection. The source must already hold the entity; `prepare_export`
+rejects an entity the source does not own. The source sends `Import`, the target
+stages it, the source sends `Commit`, and the source releases only after the
+commit reply. If that reply is lost, the source queries `Status` and releases
+only if the target reports the entity. Staged imports expire with the ticket,
+so a source crash does not block the player id forever. A `Status` request
+reports held, pending, committed and exporting state. `Hold` and `Export` are
+accepted only from a loopback peer, so a remote host cannot claim or export an
+arbitrary entity. `pnet-server` starts the listener with `--handoff-port`,
+`--handoff-shard`, `--handoff-key` and one or more `--handoff-trust
+SHARD_ID=PATH` entries. A `CommitHook` runs on the target before the commit
+reply; the server can append the committed entity to `--handoff-report`. The
+two-process test starts two `pnet-server` processes and moves one entity across
+the border. It also checks that an untrusted source is rejected.
+
+`pnet_core::rendezvous` is an in-memory registry keyed by region. A shard
+registers and heartbeats its address, player count and capacity. A lookup
+returns a healthy shard with enough free slots and the lowest load ratio. The
+`pnet-server rendezvous` subcommand serves `/v1/register`, `/v1/heartbeat`,
+`/v1/lookup` and `/v1/health` on a loopback TCP port.
+
+## Metrics and tracing
+
+The packet loop publishes its counters to `pnet_core::metrics::Metrics` once
+per second. `pnet-server --metrics` serves the Prometheus text at `/metrics` on
+a loopback port and requires the admin bearer token. It refuses a non-loopback
+bind. The per-second JSON status line remains for logs. Handshake, token
+verification and snapshot passes emit `tracing` spans in `pnet-core`; the
+server binary installs the subscriber, so `RUST_LOG=debug` shows one handshake
+end to end.
+
 ## Scale-out
 
 * One process = one shard = up to 8,192 sessions.
@@ -132,9 +211,14 @@ synced and zero client errors.
 * The world is per shard. For a seamless city, shard by geographic zone and hand
   off entities at the border, or run the world on a separate process.
 
-## Not implemented yet
+## Boundaries
 
-* Rekey. One key per direction; see the wire document for limits.
-* NAT traversal, connection migration, stateless handshake cookies.
 * One-use join tokens and an issuer service. Tokens are bearer credentials.
-* Compression and delta snapshots. Delta is the next big bandwidth win.
+* Game-world placement of a handed-off entity. The transport commits the signed
+  entity between processes; a game adapter still spawns it in its world.
+* Full NAT traversal. Path validation covers rebinding, not hole punching
+  through a symmetric NAT.
+* An independent audit. The construction is documented and tested, not audited.
+
+See [RELEASE.md](RELEASE.md) for the evidence behind each implemented feature
+and the two external gates.

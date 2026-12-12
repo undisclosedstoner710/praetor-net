@@ -29,30 +29,12 @@ pub struct Cell {
 
 impl Cell {
     pub fn data(msg_id: u64, frag_index: u16, frag_count: u16, payload: &[u8]) -> Self {
-        let kind = if frag_index + 1 == frag_count {
-            CELL_FIN
-        } else {
-            CELL_DATA
-        };
-        Self {
-            kind,
-            flags: 0,
-            frag_index,
-            frag_count,
-            msg_id,
-            payload: payload.to_vec(),
-        }
+        let kind = if frag_index + 1 == frag_count { CELL_FIN } else { CELL_DATA };
+        Self { kind, flags: 0, frag_index, frag_count, msg_id, payload: payload.to_vec() }
     }
 
     pub fn padding(msg_id: u64) -> Self {
-        Self {
-            kind: CELL_PAD,
-            flags: 0,
-            frag_index: 0,
-            frag_count: 1,
-            msg_id,
-            payload: Vec::new(),
-        }
+        Self { kind: CELL_PAD, flags: 0, frag_index: 0, frag_count: 1, msg_id, payload: Vec::new() }
     }
 }
 
@@ -176,11 +158,7 @@ impl CellCipher {
         let mut aad = Vec::with_capacity(LABEL_CELL.len() + 2);
         aad.extend_from_slice(LABEL_CELL);
         aad.extend_from_slice(&u16be(cell_size as u16));
-        Ok(Self {
-            seal: SealKey::new(record_key)?,
-            cell_size,
-            aad,
-        })
+        Ok(Self { seal: SealKey::new(record_key)?, cell_size, aad })
     }
 
     pub fn seal_cell(&self, cell: &Cell) -> Result<Vec<u8>> {
@@ -202,11 +180,7 @@ pub struct ReplayWindow {
 
 impl ReplayWindow {
     pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            seen: HashMap::new(),
-            order: VecDeque::new(),
-        }
+        Self { capacity, seen: HashMap::new(), order: VecDeque::new() }
     }
 
     pub fn accept(&mut self, msg_id: u64, frag: u16) -> Result<()> {
@@ -241,11 +215,7 @@ pub struct Assembler {
 
 impl Assembler {
     pub fn new(max_message_bytes: usize, max_fragments: usize) -> Self {
-        Self {
-            pending: HashMap::new(),
-            max_message_bytes,
-            max_fragments,
-        }
+        Self { pending: HashMap::new(), max_message_bytes, max_fragments }
     }
 
     pub fn push(&mut self, cell: &Cell) -> Result<Option<(u64, Vec<u8>)>> {
@@ -410,10 +380,7 @@ impl SecureChannel {
             return Ok(Received::Padding);
         }
         match self.assembler.push(&cell)? {
-            None => Ok(Received::Fragment {
-                kind: cell.kind,
-                msg_id: cell.msg_id,
-            }),
+            None => Ok(Received::Fragment { kind: cell.kind, msg_id: cell.msg_id }),
             Some((msg_id, data)) => Ok(Received::Complete { msg_id, data }),
         }
     }

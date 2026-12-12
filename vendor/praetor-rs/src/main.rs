@@ -47,7 +47,10 @@ fn parse() -> Args {
 }
 
 fn load_key(args: &Args) -> Result<[u8; 32]> {
-    let path = args.flags.get("key").ok_or(Error::Key)?;
+    let path = args
+        .flags
+        .get("key")
+        .ok_or(Error::Key)?;
     let raw = fs::read(path).map_err(|_| Error::Key)?;
     if raw.len() == 32 {
         let mut k = [0u8; 32];
@@ -90,9 +93,7 @@ fn read_input(args: &Args) -> Result<Vec<u8>> {
         Some(p) => fs::read(p).map_err(|_| Error::Malformed),
         None => {
             let mut buf = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|_| Error::Malformed)?;
+            std::io::stdin().read_to_end(&mut buf).map_err(|_| Error::Malformed)?;
             Ok(buf)
         }
     }
@@ -102,9 +103,7 @@ fn write_output(args: &Args, data: &[u8]) -> Result<()> {
     match args.flags.get("out") {
         Some(p) => fs::write(p, data).map_err(|_| Error::Malformed),
         None => {
-            std::io::stdout()
-                .write_all(data)
-                .map_err(|_| Error::Malformed)?;
+            std::io::stdout().write_all(data).map_err(|_| Error::Malformed)?;
             Ok(())
         }
     }
@@ -129,16 +128,9 @@ fn run(args: &Args) -> Result<()> {
     match args.cmd.as_str() {
         "keygen" => {
             let key: [u8; 32] = praetor::util::random_array();
-            let out = args
-                .flags
-                .get("out")
-                .cloned()
-                .unwrap_or_else(|| "praetor.key".into());
+            let out = args.flags.get("out").cloned().unwrap_or_else(|| "praetor.key".into());
             let b64 = encode_b64(&key);
-            let json = format!(
-                "{{\"version\":1,\"suite\":\"PRAETOR/1\",\"key\":\"{}\"}}\n",
-                b64
-            );
+            let json = format!("{{\"version\":1,\"suite\":\"PRAETOR/1\",\"key\":\"{}\"}}\n", b64);
             fs::write(&out, json).map_err(|_| Error::Malformed)?;
             #[cfg(unix)]
             {
@@ -267,10 +259,7 @@ fn bench() -> Result<()> {
     for _ in 0..kem_iters {
         black_box(praetor::xwing::decapsulate(black_box(&ct), black_box(&sk))?);
     }
-    println!(
-        "kem.decaps     {:8.0} ops/s",
-        kem_iters as f64 / t.elapsed().as_secs_f64()
-    );
+    println!("kem.decaps     {:8.0} ops/s", kem_iters as f64 / t.elapsed().as_secs_f64());
 
     let hs_iters = 50;
     let t = Instant::now();
@@ -300,17 +289,10 @@ fn selftest() -> Result<()> {
 
     let pm = PmarineKey::new(&key)?;
     let pm_env = pm.seal_random(&pt, b"selftest")?;
-    assert_eq!(
-        pm.open(&pm_env, b"selftest", false)?,
-        pt,
-        "pmarine roundtrip"
-    );
+    assert_eq!(pm.open(&pm_env, b"selftest", false)?, pt, "pmarine roundtrip");
     let mut pm_bad = pm_env.clone();
     pm_bad[100] ^= 1;
-    assert!(
-        pm.open(&pm_bad, b"selftest", false).is_err(),
-        "pmarine tamper"
-    );
+    assert!(pm.open(&pm_bad, b"selftest", false).is_err(), "pmarine tamper");
 
     let ct = container::encrypt_bytes(&pt, &key, 1024, None, b"")?;
     let (back, _) = container::decrypt_bytes(&ct, &key)?;
@@ -323,24 +305,12 @@ fn encode_b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     out
 }

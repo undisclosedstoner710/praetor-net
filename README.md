@@ -26,13 +26,19 @@ It is built to remove the two limits that hold most game transports back:
 1. **TCP-style head-of-line blocking.** A late packet must not delay every newer
    packet. pnet sends every state update as its own UDP datagram.
 2. **Per-packet overhead.** A snapshot at 20 Hz leaves no room for 80-byte
-   envelopes or fixed 1 KiB cells. pnet uses a 33-byte record envelope and an
+   envelopes or fixed 1 KiB cells. pnet uses a 37-byte record envelope and an
    optional 11-byte-per-player compact snapshot.
 
-The result is a stack that can hold a fixed 8,192-session shard, keep every
-client synchronised at about 18.6 snapshots per second on loopback, and 16.7
-with 5% loss and 30 ms jitter, and run snapshot senders in parallel without a
-mutex on the 20 Hz path.
+The current build holds a fixed 8,192-session shard, keeps every client
+synchronised at 17.44 snapshots per second on loopback with stateless cookies,
+rekey and delta snapshots, and runs snapshot senders in parallel without a
+mutex on the 20 Hz path. Short WAN and lossy profile runs pass the 15 Hz p05
+gate, and a 100-client mobile run passes at p05 15.3 Hz. An earlier build
+measured 16.66 Hz at 8,192 with 5% simulated loss and 30 ms jitter, before
+deltas. A 2,000-client run over a real WAN with the same
+injected loss and jitter failed the 15 Hz bar at 2.39 Hz delivered (2.83 Hz
+after the join ramp); see
+[Capacity](docs/CAPACITY.md#2000-clients-over-a-real-wan-with-simulated-loss-and-jitter--fails-the-15-hz-bar).
 
 **This repository is the networking stack, not a game.** It contains no game
 client, game-rules server, launcher, mod, map or game content. The optional
@@ -57,9 +63,10 @@ game-protocol schema is a generic wire contract for an adapter that you own.
 - [Testing](#testing)
 - [Benchmarks](#benchmarks)
 - [Deployment](#deployment)
+- [Agent MCP](#agent-mcp)
 - [Repository layout](#repository-layout)
 - [Limitations](#limitations)
-- [Roadmap](#roadmap)
+- [Release status](#release-status)
 - [FAQ](#faq)
 - [License and credits](#license-and-credits)
 
@@ -69,34 +76,58 @@ game-protocol schema is a generic wire contract for an adapter that you own.
 
 **Private preview.** The repository is private while the API, wire format and
 operational model settle. PRAETOR NET/1 is a working stack, not a finished
-product. Version 1.0 will freeze the wire format and add the items in the
-[roadmap](#roadmap).
+product. The wire format is at version 3; the build state and the external 1.0
+gates are in [release status](docs/RELEASE.md).
 
 What is proven today:
 
 - 8,192 encrypted UDP clients on one shard, all welcomed and synced.
-- 18.55 snapshots per second per client at 8,192 sessions on loopback.
+- 17.44 snapshots per second per client at 8,192 sessions on loopback with
+  cookies, rekey and delta snapshots; p05 17.05 Hz, 0 client errors.
 - 8,192/8,192 clients synced at 16.66 Hz with 5% simulated loss in both
-  directions and 30 ms downstream jitter; 0 client errors.
+  directions and 30 ms downstream jitter; this was an earlier build before
+  deltas and cookies, 0 client errors.
+- Short WAN (2%/20 ms), lossy (5%/30 ms) and mobile (5%/50 ms) profile runs
+  passed the 15 Hz p05 gate; mobile measured 16.70 Hz average and p05 15.3 Hz
+  with 100 clients over 10 s.
+- A real-WAN 2,000-client run completed with all clients welcomed, but only
+  1,909 synced at 2.39 Hz (2.83 Hz after the join ramp). It failed the 15 Hz
+  bar; see [Capacity](docs/CAPACITY.md).
 - 0 client errors, 0 server send errors and 0 protocol violations in the
   headline run.
 - 8,000 protocol-8 bots plus both real LARP clients with the supported mixed
-  profile: 9 entities and 16 snapshot threads, 15.43 Hz and 8,000/8,000 synced.
+  profile: 9 entities and 16 snapshot threads, 15.43 Hz and 8,000/8,000 synced
+  (reports in `docs/benchmarks/`).
+- Stateless handshake cookies: a spoofed flood allocates no pending slot.
+- In-place rekeying: the record header carries a key epoch and both sides derive
+  the next key without a reconnect.
+- Delta snapshots with a NACK-driven keyframe, plus optional RLE compression.
+- Connection migration: a new source address must echo a path challenge before
+  the session switches.
+- A Prometheus `/metrics` endpoint, structured tracing spans, signed cross-shard
+  handoff tickets, a TCP shard-to-shard handoff transport and a rendezvous
+  registry.
 - A full unit and integration test suite, including a real handshake, encrypted
-  records, snapshot sync, vehicle claims, identity retention, disconnect events
-  and the compact/game protocol boundary.
+  records, snapshot sync, cookies, rekey, delta recovery, migration, a
+  two-process shard handoff, vehicle claims, identity retention, disconnect
+  events and the compact/game protocol boundary.
 
 What is **not** proven today:
 
-- Real WAN behaviour, NAT, Wi-Fi, mobile networks or a multi-hour soak. Loss
-  and jitter are simulated inside the load client.
+- Real WAN behaviour at the claimed rates, NAT, Wi-Fi, mobile networks or a
+  multi-hour soak. The 2,000-client real-WAN test failed the 15 Hz bar; its
+  loss and jitter are still simulated inside the load client.
 - Human gameplay at 8,192 players.
 - The 24-entity, 8-thread protocol-8 mixed profile at 8,000 clients. It synced
   3,082/8,000 at 6.71 Hz; 9 entities with 16 snapshot threads is the supported
   single-host mixed profile. See [Capacity](docs/CAPACITY.md#protocol-8-mixed-8k-profile--supported-limit).
 - An independent cryptographic audit.
-- Rekeying or delta snapshots.
+- Game-world placement of a handed-off player. The TCP transport moves and
+  commits the signed entity between two shard processes; a game adapter still
+  spawns it in its world.
 - One-use join tokens. A copied bearer token works until it expires.
+- Human gameplay on the WAN or mobile soak profiles. The profiles and the
+  two-hour script exist; the human runs do not.
 
 Those limits are deliberate and are listed again in [Limitations](#limitations).
 The headline number is a transport and server-loop result on loopback; it is
@@ -134,36 +165,40 @@ fake counters.
 | Welcomed | **8,192** |
 | Synced (echo within 3 m) | **8,192** |
 | Saw a peer in a snapshot | 8,192 |
-| Snapshot rate per client | **18.554 Hz** |
-| RTT average / p95 | **57.4 / 99 ms** |
-| Client inputs | 1,600,955 |
-| Client snapshots received | 3,039,889 |
-| Server snapshots sent | 6,439,868 |
+| Snapshot rate per client | **17.442 Hz** (p05 17.05, p50 17.5) |
+| RTT average / p95 | **69.5 / 145 ms** |
+| Handshake p50 / p95 | 327 / 379 ms |
+| Client inputs | 1,600,803 |
+| Client snapshots received | 2,857,735 |
+| Server snapshots sent | 3,141,713 (2,900,794 as deltas, 92.3%) |
+| Cookie challenges | 8,192 |
 | Client errors | **0** |
 | Server send / receive errors | **0 / 0** |
 | Protocol violations | **0** |
-| Snapshot pass maximum | 34 ms |
-| Event-loop maximum lag | **115 ms** |
-| Server lifetime | 60 s (20 s load + idle tail) |
-| **Impaired 8k run** | **16.66 Hz, 8,192/8,192 synced, 5% loss + 30 ms jitter** |
+| Snapshot pass maximum | 28 ms |
+| Event-loop maximum lag | **100 ms** |
+| Server lifetime | 23 s (20 s load + 3 s idle tail) |
+| **Earlier 8k impaired run** | **16.66 Hz, 8,192/8,192 synced, 5% loss + 30 ms jitter, pre-delta build** |
 
 Hardware: Windows, 32 logical cores, 64 GB RAM, loopback, release build with
 thin LTO. The server used 8 snapshot threads, a 30 Hz tick, a 20 Hz snapshot,
 80 m interest radius and 24 entities. The client used 16 threads and 10 Hz
 input. Raw reports:
 
-- [`docs/benchmarks/load-8192-final.json`](docs/benchmarks/load-8192-final.json)
-- [`docs/benchmarks/server-8192-final.json`](docs/benchmarks/server-8192-final.json)
+- [`docs/benchmarks/load-8192-delta.json`](docs/benchmarks/load-8192-delta.json)
+- [`docs/benchmarks/server-8192-delta.json`](docs/benchmarks/server-8192-delta.json)
 
-The server wrote 2.09 GB and read 115.5 MB over its 60 s lifetime, including the
-idle tail after the clients stopped. That is about 278 Mbit/s cumulative
-average, not a steady-state peak. See [Benchmarks](#benchmarks) for the method,
-the earlier scaling curve and the caveats.
+The server wrote 839 MB and read 192.4 MB over its 23 s lifetime. That is about
+292 Mbit/s cumulative average, not a steady-state peak. An earlier report from a
+60 s server lifetime showed 46.7% deltas. That report counted about 20 s of
+keyframes sent to idle sessions after the 20 s load, until the 20 s idle
+timeout; the ACK/base path was not the cause. This 23 s run leaves a 3 s tail and
+reports 92.3%. The earlier pre-delta run wrote 2.09 GB and read 115.5 MB. See
+[Benchmarks](#benchmarks) for the method, the scaling curve and the caveats.
 
-The impaired 8k run used 16 snapshot threads. The server measured 3.94% loss,
-reduced its average send rate to 18.51 Hz, and recorded 1,848,973 pace or
-congestion skips. The tick stayed at 26.9-28.7 Hz under load and returned to
-30 Hz after the load stopped. See [Capacity](docs/CAPACITY.md#8192-sessions-with-simulated-wan-loss-and-jitter).
+The earlier impaired 8k run used 16 snapshot threads. The server measured 3.94%
+loss, reduced its average send rate to 18.51 Hz, and recorded 1,848,973 pace or
+congestion skips. See [Capacity](docs/CAPACITY.md#8192-sessions-with-simulated-wan-loss-and-jitter).
 
 ---
 
@@ -214,13 +249,17 @@ required game engine, launcher or account system.
 | Area | What is included |
 | --- | --- |
 | Transport | Raw UDP, one datagram per state update, 1,200-byte maximum datagram |
-| Handshake | X-Wing (ML-KEM-768 + X25519), ephemeral X25519, HKDF-SHA256, HMAC confirmations |
-| Records | ChaCha20-Poly1305, 17-byte header, 16-byte tag, 33-byte total overhead |
+| Handshake | X-Wing (ML-KEM-768 + X25519), stateless address cookie, ephemeral X25519, HKDF-SHA256, HMAC confirmations |
+| Records | ChaCha20-Poly1305, 21-byte header with key epoch, 16-byte tag, 37-byte total overhead |
+| Rekey | In-place key chain, 2^24 records per epoch by default, four-epoch overlap |
 | Replay defence | 32-packet sliding window, sequence-derived nonce |
 | Sessions | Fixed 8,192-slot table, salted 32-bit connection ids, source-address binding |
 | Tick / snapshot | 30 Hz authoritative tick, 20 Hz snapshot, configurable radius and entity cap |
 | Interest | 50 m spatial grid, per-client radius, per-snapshot entity cap |
 | Snapshot path | Parallel build/seal/send threads, no 20 Hz mutex, per-session ACK loss control and token pacing |
+| Delta snapshots | Optional per-session delta with absolute echo, keyframe every 40 frames, NACK recovery, optional RLE compression |
+| Migration | Authenticated path challenge before a source-address switch; client `rebind()` |
+| Operations | Prometheus `/metrics`, tracing spans, TCP shard handoff, rendezvous registry |
 | Reliable channel | Ordered delivery, cumulative ack, 250 ms RTO, 24 attempts, 900-byte bodies |
 | Compact mode | 29-byte input, 26 + 11n snapshot, centimetre deltas, centidegree yaw |
 | Game mode | Bincode `ClientMessage` / `ServerMessage`, players, vehicles, NPCs, chat, voice, events |
@@ -287,7 +326,9 @@ Inside `pnet-core`:
 
 ```text
 src/crypto.rs        X-Wing handshake and key schedule
-src/packet.rs        33-byte record layer and replay window
+src/packet.rs        37-byte record layer and replay window
+src/handoff.rs       signed export tickets and the authority state machine
+src/handoff_transport.rs TCP import/commit/export control plane
 src/proto.rs         compact input/snapshot, reliable frames, fragmentation
 src/proto8.rs        mapping between the internal world and game protocol v8
 src/game_protocol.rs generic game wire schema (players, vehicles, NPCs, events)
@@ -308,7 +349,8 @@ in [`docs/WIRE.md`](docs/WIRE.md).
 
 | Flight | Direction | Size | Contents |
 | --- | --- | ---: | --- |
-| Init | client → server | 1,176 + 3 + name + token | magic, version 2, nonce, ephemeral X25519 key, X-Wing ciphertext, name, optional join token |
+| Challenge | server → client | 32 | stateless cookie bound to address, port and time slot |
+| Init | client → server | 1,196 + name + token | magic, version 3, nonce, ephemeral X25519 key, X-Wing ciphertext, name, optional join token, cookie |
 | Accept | server → client | 92 | connection id, nonce, ephemeral X25519 key, server confirmation |
 | Confirm | client → server | 40 | client confirmation |
 | Reject | server → client | 8 | join-token rejection reason |
@@ -318,6 +360,12 @@ secret. The session secret mixes the X-Wing secret, the ephemeral X25519 secret
 and the transcript hash, then expands it with HKDF-SHA256 into a client→server
 key, a server→client key and a confirmation key. A wrong server key or a
 tampered accept cannot produce a valid confirmation.
+
+Every client first answers a stateless cookie challenge. The cookie is
+`HMAC(server_secret, address || port || ten-second slot)` and the server keeps
+no per-client state for it. A spoofed init receives a 32-byte challenge to the
+claimed source and allocates no pending slot. The client appends the cookie to
+the same init and retries.
 
 A public shard can also require a signed join token. The token is an Ed25519
 credential with an expiry and an optional player-name binding. The server checks
@@ -329,18 +377,20 @@ can omit it.
 ### Record layer
 
 ```text
-type u8 · connection id u32 · sequence u32 · ack u32 · ack_bits u32
-ciphertext · 16-byte Poly1305 tag
+type u8 · connection id u32 · key epoch u32 · sequence u32 · ack u32 ·
+ack_bits u32 · ciphertext · 16-byte Poly1305 tag
 ```
 
-- Header: **17 bytes**. Tag: **16 bytes**. Total overhead: **33 bytes**.
-- Nonce: direction (u32 LE) ‖ sequence (u64 LE). A key is unique per direction
-  per session, so the nonce never repeats.
+- Header: **21 bytes**. Tag: **16 bytes**. Total overhead: **37 bytes**.
+- Nonce: direction (u32 LE) ‖ epoch (u32 LE) ‖ sequence (u32 LE). A rekey moves
+  to a new epoch and restarts the sequence, so the nonce never repeats.
 - The header is the AEAD associated data.
-- Replay window: 32 packets. A record at or below the window is rejected before
-  decryption; the window advances only after the tag verifies.
-- A key may produce 2^32 records; the sender refuses to wrap. A session must
-  reconnect before that point.
+- Replay window: 32 packets per epoch. A record at or below the window is
+  rejected before decryption; the window advances only after the tag verifies.
+- Rekey: the next key is `HMAC-SHA256(current, "PRAETOR/1/rekey" || epoch)`. A
+  sender rotates before 2^24 records by default, never wraps 2^32, and a
+  receiver derives forward on demand. Four old epochs stay valid for reordered
+  records; an epoch more than 64 ahead is rejected before derivation.
 
 ### Compact mode
 
@@ -350,6 +400,10 @@ Compact mode is the high-scale path. It does not need a game schema.
 - **Snapshot:** 26 bytes of header plus 11 bytes per entity.
   - own authoritative position (absolute, so the client can verify sync)
   - entity slot, centimetre deltas, centidegree yaw, gait flags
+- **Delta:** a client can ask for per-session deltas. A delta names the base
+  tick and carries only changed fields. A missed base sends a NACK and the next
+  frame is a full keyframe; a keyframe also arrives every 40 frames. Optional
+  RLE compression is negotiated with an input flag.
 - **Interest:** spatial grid at 50 m; default 80 m radius and 24 entities in the
   scale run. Both are configurable.
 - **Rate:** 20 Hz snapshots, 30 Hz tick. Input is client-driven; the load test
@@ -406,7 +460,7 @@ Large game-protocol messages use unreliable fragments:
 ### Clone and build
 
 ```bash
-git clone https://github.com/undisclosedstoner710/praetor-net.git
+git clone https://github.com/LeonidaMP/praetor-net.git
 cd praetor-net
 cargo build --release
 ```
@@ -515,6 +569,7 @@ git-ignored.
 pnet-server keygen [--out keys]
 pnet-server join-keygen [--out keys]
 pnet-server token [--join-key keys/join.key] [--name NAME] [--ttl-seconds 3600]
+pnet-server rendezvous [--bind 127.0.0.1] [--port 39080]
 pnet-server serve [options]
 ```
 
@@ -531,6 +586,10 @@ pnet-server serve [options]
 | `--sessions` | `8192` | Slots to open, 1..8192; game mode is capped at 2,048 |
 | `--tick-hz` | `30` | Authoritative tick rate |
 | `--snapshot-hz` | `20` | Snapshot rate |
+| `--compress-snapshots` | off | Offer optional RLE snapshot compression to clients that advertise it |
+| `--metrics` | off | Serve Prometheus `/metrics` on a loopback port |
+| `--metrics-bind` | `127.0.0.1` | Metrics bind; a non-loopback address is refused |
+| `--metrics-port` | `39003` | Metrics port; needs the admin bearer token |
 | `--radius` | `80` | Player interest radius, metres |
 | `--entities` | `24` | Maximum players per snapshot; capped at 64 |
 | `--vehicle-radius` | `450` | Vehicle interest radius, metres |
@@ -631,6 +690,7 @@ Useful public fields and methods:
 | `Client::rtt_ms` | Latest ping round-trip time |
 | `Client::errors` | Client-side error count |
 | `Client::connect` | Blocking convenience wrapper for tools |
+| `Client::rebind` | Move the local socket to a new port and validate the path |
 
 The load generator uses the same `Client` type. Its 8,192 sockets complete the
 same handshake and decrypt the same records as a game adapter would.
@@ -710,7 +770,8 @@ integration notes.
 A shard is one process with a fixed 8,192-session table. The design is sized
 for one packet thread plus N snapshot threads. On the reference machine:
 
-- 8 snapshot threads reached 18.55 Hz at 8,192 sessions on loopback.
+- 8 snapshot threads reached 17.44 Hz at 8,192 sessions on the current build;
+  an earlier build reached 18.55 Hz.
 - 16 snapshot threads reached 16.66 Hz at 8,192 sessions with 5% loss and
   30 ms jitter; all 8,192 clients stayed synced.
 - The 20 Hz snapshot pass peaked at 16 ms in the impaired 16-thread run.
@@ -725,9 +786,33 @@ decrypts about 82k inputs/s, then runs the world and reliable channel.
 - Run one process per UDP port or per CPU group.
 - Point each client at the nearest shard.
 - Shard by region or play area.
-- Use a rendezvous/registry service to publish addresses.
-- Hand off entities at shard borders in your game layer; pnet does not
-  implement cross-shard migration.
+- Run `pnet-server rendezvous` to publish addresses and capacity, and query
+  `/v1/lookup` before a client connects.
+- Create one handoff keypair per shard with
+  `pnet-server handoff-keygen --out keys/shard-1`.
+- Start the target shard with a handoff listener and the source key it trusts:
+  ```bash
+  pnet-server serve ... --handoff-port 39120 --handoff-shard 2 \
+    --handoff-trust 1=keys/shard-1.pub
+  ```
+  Repeat `--handoff-trust SHARD_ID=PATH` for each source shard.
+- Start the source shard with its signing key:
+  ```bash
+  pnet-server serve ... --handoff-port 39119 --handoff-shard 1 \
+    --handoff-key keys/shard-1.key
+  ```
+- The source must already hold the player. A game adapter calls `hold` before
+  export, or a loopback caller sends the local `Hold` request. Call
+  `pnet_core::handoff_transport::export` with the player's `EntitySnapshot`, or
+  trigger the source listener from a loopback process. The source signs the
+  ticket, the target stages it over TCP, the target commits it, and the source
+  releases authority only after the commit reply.
+- Add `--handoff-report path.jsonl` on the target to append each committed
+  entity. The transport calls a commit hook before it replies, so the game
+  adapter can place the entity in its world there.
+- Keep the handoff TCP port on a private network. It is a control plane, not
+  the game UDP port. A game adapter still places the committed entity in its
+  world.
 
 A 1 Gbit link can carry the compact 8,192 profile with little headroom. A
 10 Gbit link or multiple shards leaves room for bursts, retransmits and growth.
@@ -738,18 +823,18 @@ Compact snapshot at 24 players:
 
 ```text
 payload      26 + 24 × 11          = 290 B
-record       290 + 33              = 323 B
-UDP/IPv4     323 + 28              = 351 B
-per second   8,192 × 20 × 351      ≈ 57.5 MB/s = 460 Mbit/s
+record       290 + 37              = 327 B
+UDP/IPv4     327 + 28              = 355 B
+per second   8,192 × 20 × 355      ≈ 58.2 MB/s = 465 Mbit/s
 ```
 
 Input at 10 Hz:
 
 ```text
 payload      29 B
-record       29 + 33               = 62 B
-UDP/IPv4     62 + 28               = 90 B
-per second   8,192 × 10 × 90        ≈ 7.4 MB/s = 59 Mbit/s
+record       29 + 37               = 66 B
+UDP/IPv4     66 + 28               = 94 B
+per second   8,192 × 10 × 94        ≈ 7.7 MB/s = 61 Mbit/s
 ```
 
 The measured average was lower because not every client had 24 visible peers.
@@ -763,13 +848,21 @@ The server report is a lifetime average, not an instantaneous peak.
 
 - **Server authentication:** only the holder of the pinned X-Wing secret can
   produce a valid accept and server confirmation.
+- **Admission:** a new source must answer a stateless cookie bound to its
+  address, port and a ten-second slot before a pending slot exists.
 - **Join authentication:** when `--join-public-key` is set, a client needs an
   Ed25519 token with a valid signature and an unexpired lifetime. A token can
   also be bound to one handshake name. The server checks the token before the
   KEM step.
 - **Confidentiality:** every record after the handshake is ChaCha20-Poly1305.
-- **Integrity:** the 17-byte header is authenticated as associated data.
-- **Replay resistance:** 32-packet window; a replay is rejected before decrypt.
+- **Integrity:** the 21-byte header, including the key epoch, is authenticated
+  as associated data.
+- **Replay resistance:** 32-packet window per epoch; a replay is rejected before
+  decrypt.
+- **Rekey:** the sender rotates before 2^24 records by default. The next key is
+  an HMAC of the current key; old epochs are rejected after a four-epoch overlap.
+- **Migration:** a new source address must echo a nonce challenge before the
+  session switches. The old address cannot inject after the switch.
 - **Forward secrecy:** the ephemeral X25519 exchange is destroyed after the
   handshake; a later server-key compromise does not recover recorded sessions.
 - **Transcript binding:** init, accept, nonces, connection id and keys are
@@ -781,10 +874,16 @@ The server report is a lifetime average, not an instantaneous peak.
   it until it expires. The init is plaintext, so a network observer can copy a
   token. Use short lifetimes and a firewall. Tokens are not one-use yet. Use a
   different join key per shard; there is no audience field.
-- **No rekey.** One key per direction per session. The sequence limit is 2^32
-  records; at a sustained 160k records/s that is about 7.4 hours.
-- **No stateless handshake cookie.** A flood can occupy pending handshake slots.
-  Use a low `--hs-per-ip`, a firewall and admission control.
+- **The handoff control plane has no TLS.** Tickets are signed, but the
+  entity data and status replies are plaintext on the TCP link. Run the handoff
+  port on a private network or VPN, and keep `Hold` and `Export` on loopback.
+- **Handoff authority is in memory.** A source crash after the target commits
+  but before the source releases can leave both sides authoritative. A
+  production deployment needs a persistent journal or operator reconciliation.
+  Staged imports expire with the ticket, but a restarted target can accept a
+  replayed ticket until its TTL ends.
+- **Path validation is not NAT traversal.** It preserves a session through a
+  rebinding; it does not punch through a symmetric NAT.
 - **Not audited.** The construction is documented and tested, but it is not a
   substitute for an independent cryptographic review.
 
@@ -813,16 +912,33 @@ The suite covers:
 - player identity retention across snapshots
 - `PlayerLeft` on disconnect and batched multi-player removal
 - compact clients receiving no game-protocol application frames
+- stateless cookie challenge and a spoofed flood that allocates no slot
+- in-place rekey across the sequence boundary, and a lost-epoch chain
+- delta snapshots with NACK recovery, optional compression, and a keyframe after
+  a lost baseline
+- a real client rebinding its socket and keeping the session
+- handoff ticket signatures, duplicate rejection and the authority hand-off
+- a two-process handoff between two `pnet-server` binaries over TCP
+- rendezvous lookup by health, capacity and lowest load
+- property tests over the decoders and the record layer
+- `cargo-fuzz` targets for init, record, snapshot, input/fragment and token
+  parsers
 
 The integration tests start a real server on an ephemeral port and use the real
 `Client` state machine. They do not mock the transport.
 
-For scale:
+For scale and WAN profiles:
 
 ```bash
 ./scripts/scale-test.sh
 ./scripts/late-join.sh
+./scripts/soak.sh                 # two hours per profile: cable, wan, lossy, mobile
 ```
+
+`pnet-load` takes `--profile cable|wan|lossy|mobile` and gates a report on p05
+per-client Hz (`--min-hz`, default 15) and synced clients (`--min-sync-pct`,
+default 99). The soak script writes one load and one server report per profile.
+The two-hour human runs are not done yet.
 
 The load generator reports a client as **synced** only when its own
 authoritative echo is within `--sync-radius` of the position it sent. A socket
@@ -844,19 +960,19 @@ that only completes a handshake cannot pass.
 6. Read the load report for per-client snapshot rate and the server report for
    loop health.
 
-### Final run
+### Current build run (cookies + delta)
 
 Commands:
 
 ```bash
 pnet-server serve --key keys/server.key --port 39501 \
   --sessions 8192 --snap-threads 8 --protocol compact \
-  --radius 80 --entities 24 --seconds 60 \
-  --report out/server-8192-final.json
+  --radius 80 --entities 24 --seconds 23 \
+  --report out/server-8192-delta.json
 
 pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
   --clients 8192 --threads 16 --protocol compact \
-  --seconds 20 --rate 10 --report out/load-8192-final.json
+  --seconds 20 --rate 10 --report out/load-8192-delta.json
 ```
 
 Results:
@@ -864,25 +980,35 @@ Results:
 | Metric | Value |
 | --- | ---: |
 | Created / welcomed / synced | 8,192 / 8,192 / 8,192 |
-| Snapshot rate | 18.554 Hz |
-| RTT average / p95 | 57.4 / 99 ms |
+| Snapshot rate | 17.442 Hz (p05 17.05, p50 17.5) |
+| RTT average / p95 | 69.5 / 145 ms |
+| Handshake p50 / p95 | 327 / 379 ms |
 | Client errors | 0 |
 | Server send / receive errors | 0 / 0 |
 | Protocol violations | 0 |
-| Snapshot pass maximum | 34 ms |
-| Event-loop maximum lag | 115 ms |
-| Server snapshots sent | 6,439,868 |
-| Server bytes out / in | 2.09 GB / 115.5 MB |
+| Snapshot pass maximum | 28 ms |
+| Event-loop maximum lag | 100 ms |
+| Server snapshots sent | 3,141,713 (2,900,794 delta, 92.3%) |
+| Server bytes out / in | 839 MB / 192.4 MB |
+
+This run used stateless cookies, the epoch header and per-session delta
+snapshots. The server stops 3 s after the load, so its counters do not include a
+long idle tail. A 60 s lifetime adds keyframes to idle sessions and lowers the
+reported delta share; it does not indicate an ACK failure. The earlier 18.55 Hz
+run used the pre-delta 17-byte header and no cookie challenge; its raw files
+remain in `docs/benchmarks/`.
 
 ### Earlier scaling runs
 
 | Clients | Snapshot rate | RTT avg / p95 | Notes |
 | ---: | ---: | ---: | --- |
 | 64 | 19.2 Hz | 20.8 / 21 ms | early build |
-| 2,000 | 19.1 Hz | 22.4 / 23 ms | early build |
+| 2,000 | 19.1 Hz | 22.4 / 23 ms | early build, loopback |
+| 2,000 game, real WAN + 5% loss | 2.39 Hz (2.83 steady) | 153.2 / 227 ms | failed 15 Hz bar |
 | 8,000 | 18.7 Hz | 37.2 / 74 ms | before final tuning |
-| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | final loopback run |
-| **8,192 + 5% loss + 30 ms jitter** | **16.66 Hz** | **56.8 / 77 ms** | 16 snapshot threads |
+| **8,192** | **17.44 Hz** | **69.5 / 145 ms** | current build, cookies + delta |
+| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | earlier loopback run, pre-delta |
+| **8,192 + 5% loss + 30 ms jitter** | **16.66 Hz** | **56.8 / 77 ms** | earlier build, 16 snapshot threads |
 | 200 game protocol | 19.1 Hz | 20.8 / 21 ms | game mode |
 
 The RTT floor is the client ping interval plus scheduling; the load process
@@ -899,8 +1025,9 @@ The script writes `out/server.json` and `out/load.json`. See
 [`docs/benchmarks/README.md`](docs/benchmarks/README.md) for the full method and
 the raw files.
 
-**These are loopback and client-side impairment figures.** The loss test drops
-packets inside `pnet-load`. It does not prove a real WAN, a home router, a
+**The 8,192 figures are loopback and client-side impairment figures.** The
+2,000 game row is a separate real-WAN run that failed the 15 Hz bar. Its loss
+test still drops packets inside `pnet-load`; it does not prove a home router, a
 mobile network or 8,192 human players.
 
 ---
@@ -931,8 +1058,26 @@ Operating notes:
 - A registry heartbeat is optional. Set `PNET_MASTER_TOKEN` in
   `/etc/pnet/pnet.env` and add `--master-url` / `--public-address` only if you
   run a registry service.
-- Rotate keys by starting a new shard with a new key and moving clients in a
-  controlled rollout. This build has no in-place rekey.
+- Sessions rekey in place. To rotate the pinned server key, start a new shard
+  with the new key and move clients in a controlled rollout.
+- Keep the admin and metrics ports on loopback; both require the admin token.
+
+---
+
+## Agent MCP
+
+[`pnet-mcp`](crates/pnet-mcp) is a separate stdio MCP control plane for the
+loopback admin API. Its tool set covers network-guard checks, join policy and
+moderation. A remote operator reaches the admin port through an SSH local-forward;
+the port is never exposed publicly.
+
+```bash
+cargo build -p pnet-mcp --release
+cargo test -p pnet-mcp
+```
+
+See [Agent MCP tunnel pipeline](docs/MCP.md) for the tools, token handling,
+read-only mode and client configuration.
 
 ---
 
@@ -943,19 +1088,23 @@ Operating notes:
 ├── crates/
 │   ├── pnet-core/          transport, crypto, world, server, client, game schema
 │   ├── pnet-server/        server binary
-│   └── pnet-load/          encrypted client swarm and sync verifier
+│   ├── pnet-load/          encrypted client swarm and sync verifier
+│   └── pnet-mcp/           MCP control plane and network guard tools
 ├── vendor/
 │   └── praetor-rs/         vendored hybrid post-quantum primitives (GPL)
 ├── docs/
 │   ├── ARCHITECTURE.md     one-shard design and packet flow
 │   ├── CAPACITY.md         benchmark method and capacity analysis
+│   ├── RELEASE.md          feature evidence and open external gates
+│   ├── MCP.md              agent control plane and SSH tunnel pipeline
 │   ├── GAME_PROTOCOL.md    generic game schema and adapter notes
 │   ├── WIRE.md             byte-level wire format
 │   ├── banner.svg          editable banner source
 │   ├── banner.png          rendered repository banner
 │   └── benchmarks/         raw final benchmark reports
+├── fuzz/                   cargo-fuzz targets (standalone nightly workspace)
 ├── deploy/pnet.service     systemd unit
-├── scripts/                scale and late-join tests
+├── scripts/                scale, late-join, soak and MCP tunnel wrappers
 ├── Cargo.toml              workspace
 ├── LICENSE                 GPL-3.0
 ├── NOTICE.md               copyright and scope
@@ -971,14 +1120,18 @@ only.
 
 ## Limitations
 
-- **Loopback benchmark.** No real WAN path. Loss and jitter are simulated in
-  the load client; snapshots are paced per session but not delta-compressed.
+- **Loopback headline run.** The current 8,192 figure (17.44 Hz) is a
+  transport result on one PC, not a WAN promise. Loss and jitter in the profile
+  runs are simulated in the load client.
 - **Join tokens are bearer credentials.** They prove a token was issued, not
   that the holder is the named player, unless the issuer keeps the token secret.
-- **No rekey.** A very long-lived high-rate session must reconnect.
-- **No NAT traversal or connection migration.**
-- **No delta snapshots or compression.** These are the next bandwidth wins.
-- **One shard = 8,192 slots.** Cross-shard handoff is not implemented.
+  They are not one-use.
+- **Path validation is not NAT traversal.** A rebinding keeps the session; a
+  symmetric NAT still needs another mechanism.
+- **Cross-shard transport is a control plane.** The signed entity and commit
+  cross a TCP link between shard processes. A game adapter still owns mapping
+  the committed entity into its world.
+- **One shard = 8,192 slots.**
 - **Game protocol max 2,048 players.** The transport can hold 8,192 compact
   sessions; the full schema has a lower practical player cap.
 - **Synthetic clients.** The swarm proves the transport and server loop; it is
@@ -986,20 +1139,31 @@ only.
 - **Not audited.**
 - **No game content.** This is a networking stack only.
 
+The implemented feature set and the two external gates are listed in
+[`docs/RELEASE.md`](docs/RELEASE.md).
+
 ---
 
-## Roadmap
+## Release status
+
+The evidence for each item is in [`docs/RELEASE.md`](docs/RELEASE.md). Every
+code item is in this build:
 
 - [x] Client authentication with signed, short-lived join tokens
-- [ ] In-place rekey and sequence rollover
+- [x] In-place rekey and sequence rollover
 - [x] Congestion control, pacing and per-session send budgets
-- [ ] Delta snapshots and optional compression
-- [ ] Stateless handshake cookies and stronger admission control
-- [ ] NAT traversal and connection migration
-- [ ] Cross-shard entity handoff and a rendezvous service
-- [ ] Metrics endpoint and structured tracing
-- [ ] Fuzzing, property tests and an independent security audit
-- [ ] Human gameplay soak tests and WAN profiles
+- [x] Delta snapshots and optional compression
+- [x] Stateless handshake cookies and stronger admission control
+- [x] NAT rebinding, connection migration and path validation
+- [x] Cross-shard entity handoff and a rendezvous service
+- [x] Metrics endpoint and structured tracing
+- [x] Fuzzing and property tests
+- [x] WAN/soak profiles and a two-hour script
+
+Two gates cannot be closed by code in this repository:
+
+- [ ] An independent third-party security audit of the new rekey and cookie code
+- [ ] Two-hour runs with real human clients on every profile
 
 ---
 

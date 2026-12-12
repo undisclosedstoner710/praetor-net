@@ -83,13 +83,7 @@ pub struct CircuitBreaker {
 
 impl CircuitBreaker {
     pub fn new(threshold: usize, window_ms: u64, cooldown_ms: u64) -> Self {
-        Self {
-            threshold,
-            window_ms,
-            cooldown_ms,
-            failures: VecDeque::new(),
-            open_until: 0,
-        }
+        Self { threshold, window_ms, cooldown_ms, failures: VecDeque::new(), open_until: 0 }
     }
 
     pub fn allow(&self, now_ms: u64) -> bool {
@@ -133,12 +127,7 @@ impl AuditLog {
         let mut s = [0u8; 32];
         let n = secret.len().min(32);
         s[..n].copy_from_slice(&secret[..n]);
-        Ok(Self {
-            secret: s,
-            entries: Vec::new(),
-            head: "00".repeat(32),
-            seq: 0,
-        })
+        Ok(Self { secret: s, entries: Vec::new(), head: "00".repeat(32), seq: 0 })
     }
 
     fn body(seq: u64, ts: u64, kind: &str, meta: &Value) -> String {
@@ -284,11 +273,7 @@ impl Vault {
         let mut material = [0u8; 32];
         let h = sha256(&[b"canary", id.as_bytes(), purpose.as_bytes()]);
         material.copy_from_slice(&h);
-        let policy = Policy {
-            canary: true,
-            purposes: Some(vec![purpose.to_string()]),
-            ..Policy::default()
-        };
+        let policy = Policy { canary: true, purposes: Some(vec![purpose.to_string()]), ..Policy::default() };
         self.add(id, &material, policy, now_ms)?;
         material.zeroize();
         Ok(())
@@ -296,8 +281,7 @@ impl Vault {
 
     fn precheck(&mut self, id: &str, purpose: &str, bytes: usize, now_ms: u64) -> Result<()> {
         if !self.breaker.allow(now_ms) {
-            self.audit
-                .append("deny.breaker", now_ms, json!({ "id": id }));
+            self.audit.append("deny.breaker", now_ms, json!({ "id": id }));
             return Err(Error::Policy);
         }
         let entry = self.keys.get_mut(id).ok_or(Error::Key)?;
@@ -307,19 +291,13 @@ impl Vault {
         if now_ms < entry.locked_until {
             return Err(Error::Policy);
         }
-        if entry.policy.max_key_age_ms > 0
-            && now_ms.saturating_sub(entry.created_ms) > entry.policy.max_key_age_ms
-        {
+        if entry.policy.max_key_age_ms > 0 && now_ms.saturating_sub(entry.created_ms) > entry.policy.max_key_age_ms {
             self.audit.append("deny.age", now_ms, json!({ "id": id }));
             return Err(Error::Policy);
         }
         if let Some(list) = &entry.policy.purposes {
             if !list.iter().any(|p| p == purpose) {
-                self.audit.append(
-                    "deny.purpose",
-                    now_ms,
-                    json!({ "id": id, "purpose": purpose }),
-                );
+                self.audit.append("deny.purpose", now_ms, json!({ "id": id, "purpose": purpose }));
                 return Err(Error::Policy);
             }
         }
@@ -336,53 +314,27 @@ impl Vault {
         Ok(())
     }
 
-    pub fn seal(
-        &mut self,
-        id: &str,
-        pt: &[u8],
-        purpose: &str,
-        aad: &[u8],
-        now_ms: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn seal(&mut self, id: &str, pt: &[u8], purpose: &str, aad: &[u8], now_ms: u64) -> Result<Vec<u8>> {
         self.precheck(id, purpose, pt.len(), now_ms)?;
         let aad = intent_aad(purpose, aad)?;
         let canary = self.keys[id].policy.canary;
         if canary {
-            self.alerts.push(Alert {
-                severity: "critical",
-                kind: "canary.use",
-                id: id.into(),
-            });
+            self.alerts.push(Alert { severity: "critical", kind: "canary.use", id: id.into() });
         }
         let env = self.keys[id].seal.seal_random(pt, &aad)?;
         let entry = self.keys.get_mut(id).unwrap();
         entry.bytes += pt.len() as u64;
         entry.ops += 1;
-        self.audit.append(
-            "seal",
-            now_ms,
-            json!({ "id": id, "purpose": purpose, "bytes": pt.len() }),
-        );
+        self.audit.append("seal", now_ms, json!({ "id": id, "purpose": purpose, "bytes": pt.len() }));
         Ok(env)
     }
 
-    pub fn open(
-        &mut self,
-        id: &str,
-        env: &[u8],
-        purpose: &str,
-        aad: &[u8],
-        now_ms: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn open(&mut self, id: &str, env: &[u8], purpose: &str, aad: &[u8], now_ms: u64) -> Result<Vec<u8>> {
         self.precheck(id, purpose, env.len(), now_ms)?;
         let aad = intent_aad(purpose, aad)?;
         let canary = self.keys[id].policy.canary;
         if canary {
-            self.alerts.push(Alert {
-                severity: "critical",
-                kind: "canary.use",
-                id: id.into(),
-            });
+            self.alerts.push(Alert { severity: "critical", kind: "canary.use", id: id.into() });
             let len = env.len().saturating_sub(ENVELOPE_OVERHEAD);
             let seed = sha256(&[env]);
             let mut out = Vec::with_capacity(len);
@@ -399,11 +351,7 @@ impl Vault {
                 entry.bytes += pt.len() as u64;
                 entry.ops += 1;
                 entry.auth_failures = 0;
-                self.audit.append(
-                    "open",
-                    now_ms,
-                    json!({ "id": id, "purpose": purpose, "bytes": pt.len() }),
-                );
+                self.audit.append("open", now_ms, json!({ "id": id, "purpose": purpose, "bytes": pt.len() }));
                 Ok(pt)
             }
             Err(e) => {
@@ -418,24 +366,12 @@ impl Vault {
                         entry.locked_until = now_ms + entry.policy.lockout_ms;
                     }
                 }
-                self.audit.append(
-                    "auth.fail",
-                    now_ms,
-                    json!({ "id": id, "count": self.keys[id].auth_failures }),
-                );
+                self.audit.append("auth.fail", now_ms, json!({ "id": id, "count": self.keys[id].auth_failures }));
                 if locked {
-                    self.alerts.push(Alert {
-                        severity: "high",
-                        kind: "auth.lockout",
-                        id: id.into(),
-                    });
+                    self.alerts.push(Alert { severity: "high", kind: "auth.lockout", id: id.into() });
                 }
                 if tripped {
-                    self.alerts.push(Alert {
-                        severity: "high",
-                        kind: "breaker.open",
-                        id: id.into(),
-                    });
+                    self.alerts.push(Alert { severity: "high", kind: "breaker.open", id: id.into() });
                 }
                 Err(e)
             }
@@ -648,9 +584,7 @@ impl AdmissionGate {
     }
 
     pub fn verify(&mut self, ticket: &Value, counter: u64, now_ms: u64) -> bool {
-        let challenge = ticket["challenge"]
-            .as_str()
-            .and_then(|s| hex::decode(s).ok());
+        let challenge = ticket["challenge"].as_str().and_then(|s| hex::decode(s).ok());
         let bits = ticket["bits"].as_u64().unwrap_or(0) as u32;
         let expires = ticket["expires"].as_u64().unwrap_or(0);
         let mac = ticket["mac"].as_str().and_then(|s| hex::decode(s).ok());

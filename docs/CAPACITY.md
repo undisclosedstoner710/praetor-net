@@ -4,9 +4,12 @@
 
 * Windows 10/11 x64, 32 logical cores, 64 GB RAM.
 * Rust 1.98.1, release build, thin LTO.
-* One server process and one load process, both on the same PC.
-* All traffic on `127.0.0.1` loopback. The WAN variant adds client-side loss
+* The 8,192 runs use one server process and one load process on this PC. All
+  traffic is on `127.0.0.1` loopback. Their WAN variant adds client-side loss
   and jitter, not a real Internet path.
+* The 2,000 real-WAN run sends from this Windows PC over the public Internet to
+  the live official VPS shard. It adds 5% loss and 0-30 ms jitter inside
+  `pnet-load` on top of the real path.
 
 ## Method
 
@@ -29,12 +32,67 @@ A client is reported as **welcomed** only after a valid Welcome, and as
 **synced** only after its own echo matched. A socket that merely completed a
 handshake cannot pass those checks.
 
-The server report is written by the server process. The load report is written
-by the client process and is the source for the per-client snapshot rate.
+When the server is started with `--report`, it writes a final report. The
+live official shard runs without that flag, so its 2,000-client figures come
+from the per-second status stream. The load report is written by the client
+process and is the source for the delivered snapshot rate.
 
 ## Results
 
-### 8,192 sessions — the headline run
+### Current build: 8,192 with cookies, rekey and delta snapshots
+
+```text
+command: pnet-server serve --sessions 8192 --snap-threads 8 --seconds 23
+         pnet-load --clients 8192 --threads 16 --seconds 20 --rate 10
+
+clients created:       8,192 / 8,192
+connected:             8,192
+welcomed:              8,192
+synced:                8,192
+saw a peer:            8,192
+snapshot rate:         17.442 Hz per client (p05 17.05, p50 17.5)
+client snapshots:      2,857,735
+client inputs:         1,600,803
+handshakes:            8,192 (each answered one cookie challenge)
+RTT average / p95:     69.5 / 145 ms
+handshake p50 / p95:   327 / 379 ms
+client errors:         0
+server send/recv err:  0 / 0
+server snapshots sent: 3,141,713 (2,900,794 delta, 92.3%)
+server bytes out/in:   839 MB / 192.4 MB
+snapshot pass max:     28 ms
+event-loop lag max:    100 ms
+server lifetime:       23 s (20 s load + 3 s idle tail)
+```
+
+This is a headline run with the version-3 header, stateless cookies,
+per-session deltas and the client's snapshot ACK. The extra 37-byte envelope
+and ACK traffic are included. Delta snapshots made up 92.3% of sends; the rest
+are periodic keyframes, the first frame per session and a short idle tail.
+
+The earlier 60 s-lifetime run reported 46.7% deltas. That report counted about
+20 s after the 20 s load, when every remaining session received keyframes until
+the 20 s idle timeout and no client was left to ACK. It was a measurement tail, not an ACK/base failure:
+the run had 0 NACKs. A 100-client control with a 12 s server lifetime measured
+95.3% deltas, and the 23 s run above measures 92.3%. Use a short server tail for
+any future delta-share comparison.
+
+The short profile runs below used the same build and 20 clients unless noted:
+
+| Profile | Clients / seconds | Average Hz | p05 Hz | Gate |
+| --- | ---: | ---: | ---: | --- |
+| wan (2%, 20 ms) | 20 / 3 | 18.00 | 17.0 | pass |
+| lossy (5%, 30 ms) | 20 / 4 | 17.14 | 15.0 | pass |
+| mobile (5%, 50 ms) | 100 / 10 | 16.70 | 15.3 | pass |
+
+The mobile 20-client, 3-second run measured p05 14.0 and failed; the longer
+100-client sample passed. The client delta path keeps a 16-frame history and
+applies a delta to the exact base it names, so a value that changes and changes
+back is restored correctly. Profile gates are p05 at least 15 Hz and at least 99%
+of requested clients synced. These are synthetic impairment runs, not human
+clients and not a two-hour soak.
+
+### 8,192 sessions — the earlier headline run (pre-delta build)
 
 ```text
 command: pnet-server serve --sessions 8192 --snap-threads 8 --seconds 60
@@ -108,7 +166,157 @@ The raw impaired reports are
 [`docs/benchmarks/wan-8192-load.json`](benchmarks/wan-8192-load.json) and
 [`docs/benchmarks/wan-8192-server.json`](benchmarks/wan-8192-server.json).
 
-#### How the per-session control works
+### 8,192-client handshake time and join tokens
+
+Measured 2026-12-12. Profile: compact protocol, 8,192 clients, 16 load threads,
+20 s of load, 10 Hz inputs, 8 snapshot threads, 50 s server lifetime and
+`127.0.0.1` loopback. Two runs used an open server; two used
+`--join-public-key keys/join.pub` and one shared token with no name binding. All
+four runs created, welcomed and synced 8,192 clients, with 0 client errors, 0
+rejected joins and 0 server send or receive errors.
+
+```bash
+pnet-server serve --key keys/server.key --port 39531 --sessions 8192 \
+  --snap-threads 8 --protocol compact --radius 80 --entities 24 \
+  --seconds 50 --report out/server-open.json
+
+pnet-load --server 127.0.0.1:39531 --public-key keys/server.pub \
+  --clients 8192 --threads 16 --protocol compact --seconds 20 --rate 10 \
+  --report out/load-open.json
+```
+
+Add `--join-public-key keys/join.pub` to `serve` and `--join-token <token>` to
+`pnet-load` for the token runs.
+
+`pnet-load` times each client from its init send to the first Welcome the load
+loop reads. This includes the next load-loop pass (a 20 ms sleep plus work), so
+it is a join time, not a pure network round trip. Throughput is the median
+per-client snapshot rate.
+
+| Case | Run | Handshake p50 | p95 | max | Median rate | RTT avg / p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open | 1 | 317 ms | 377 ms | 404 ms | 17.60 Hz | 69.2 / 59 / 127 ms |
+| Open | 2 | 385 ms | 446 ms | 469 ms | 17.85 Hz | 70.5 / 60 / 128 ms |
+| Token | 1 | 848 ms | 925 ms | 943 ms | 17.35 Hz | 57.0 / 51 / 108 ms |
+| Token | 2 | 854 ms | 948 ms | 969 ms | 17.35 Hz | 71.7 / 57 / 133 ms |
+
+Pair means: open handshake p50 351 ms, p95 412 ms, max 437 ms, median rate
+17.73 Hz, RTT average 69.8 ms. Token handshake p50 851 ms, p95 937 ms, max
+956 ms, median rate 17.35 Hz, RTT average 64.4 ms.
+
+A separate local 200-client smoke run (4 threads, 6 s) took 32 ms p50 open and
+62 ms p50 with a token; its raw report is not archived. The 8,192 percentiles
+include starting the whole swarm before the load window and the wait at the
+start barrier, so they show the join ramp, not one quiet client. The token runs above measured about 500 ms more at p50; run
+order and host CPU state also affect the spread, and median rate was about
+0.4 Hz lower. Those runs verified tokens inline on the packet thread.
+
+A bounded verify queue now runs the Ed25519 checks on a worker pool. The queue
+holds up to 8,192 in-flight checks; a full queue drops the init, and the client
+retries after 250 ms. The packet thread keeps the per-IP charge and allocates a
+slot only after a valid check returns. Three reruns of the same setup measured
+308-341 ms p50 (p95 376-415 ms), 18.35-18.8 Hz median rate, and 0 rejected
+joins. A same-session open run measured 311 ms p50 (p95 375 ms) at 18.7 Hz, so
+token joins now match open joins.
+
+A bad-token flood of 8,192 clients (tokens signed by another key) admitted 0
+clients: 65,536 rejected inits and 0 queue-full drops. The 8,192-client swarm
+cannot overflow the queue, because an 8,193rd address would be needed for a
+drop; a retry from an address is ignored while that address has a check in
+flight. On the same server, 200 valid clients then joined. To
+exercise the bound, a 10,000-client run with one verify worker caused 9,816
+queue-full drops, with 80,225 rejects, 0 handshakes and 0 sessions.
+
+The four median rates are 17.35-17.85 Hz. The headline setup measured a
+17.01-17.36 Hz mean in three runs; the old build (commit `fcd3e05`) measured a
+17.04-17.23 Hz mean in two. RTT is 79-104 ms now, versus 57 ms in the old
+report. The builds overlap, so the 18.55 Hz headline points to a faster machine
+state, not a recent code regression.
+
+The summary of all four runs, with each run and the pair means, is
+[`load-8192-summary.json`](benchmarks/load-8192-summary.json).
+
+### 2,000 clients over a real WAN with simulated loss and jitter — fails the 15 Hz bar
+
+Measured 2026-12-11 from this Windows PC over the public Internet to the live
+official shard at `192.34.102.143:49251`. This is a real WAN path, unlike the
+loopback runs above. `pnet-load` also dropped 5% of datagrams in both directions
+and added 0-30 ms of downstream jitter. The load process used 32 threads and
+2,000 clients for 150 s.
+
+The shard kept its live configuration: game protocol, 2,048 sessions, 48
+entities, 48 vehicles, 30 Hz tick, 20 Hz snapshot target, 4 snapshot threads and
+a 250 m radius. The only service change was removing `--quiet` for the test so
+the per-second status stream could be captured. `--quiet` was restored and the
+service restarted immediately after the run. No gameplay setting changed.
+
+An earlier 30 s attempt with 16 load threads ended at 960 welcomed clients; it
+was still inside the join ramp. The 150 s run below is the recorded result.
+
+```text
+command: pnet-load --server 192.34.102.143:49251
+         --public-key <official-server.pub> --clients 2000 --threads 32
+         --seconds 150 --protocol game --rate 10 --loss-pct 5 --jitter-ms 30
+         --report out/wan-2000-load.json
+
+clients created:       2,000 / 2,000
+connected:             2,000
+welcomed:              2,000
+synced:                1,909  (95.45%)
+saw a peer:            2,000
+all welcomed at:       65.0 s
+client snapshots:      718,334
+client inputs sent:    2,253,729
+client errors:         0
+client RTT avg / p95:  153.2 / 227 ms
+client snapshot rate:  2.39 Hz wall-clock over 150 s
+                       2.83 Hz after all clients were welcomed
+server sessions peak:  2,000
+server handshakes:     2,000
+server join rejected:  0
+server snapshots:      817,651 through 169.1 s
+server delivered rate: 3.31 Hz per client (86.4-169.1 s, 2,000 sessions)
+server target rate:    16.66 Hz average
+server flow loss:      8.38% average
+server flow RTT:       282.3 ms average
+server cwnd:           2,986 bytes average
+server egress:         137.2 Mbit/s lifetime average
+server ingress:        22.1 Mbit/s lifetime average
+server CPU:            64.2% average over 101 samples
+                       96.6% average, 81-101% range while 2k present
+                       peak 103% (pidstat)
+server snapshot pass:  max 133 ms
+server event-loop lag: max 195 ms
+```
+
+The client snapshot rate is the reported delivered rate. The server's
+`flow_rate_hz_avg` is a per-session target, not a delivery counter. The 3.31 Hz
+figure is derived from the server's `snapshots` counter over the window when all
+2,000 sessions were present. The server sent 817,651 snapshots through 169.1 s;
+clients received 718,334, or 87.8%.
+
+The run failed the harness thresholds: all clients were welcomed, but 95.45%
+synced is below 99%, and the harness's 2.39 Hz wall-clock snapshot average is
+far below 15 Hz. The post-warm-up delivered rate is 2.83 Hz. The 4-thread live
+profile reached a 133 ms snapshot pass and 195 ms event-loop lag while using
+about one CPU core. The target rate stayed at 16.66 Hz, but the shard did not
+deliver it.
+This is a capacity result for the current live game profile, not a passing
+capacity claim. It does not contradict the 2,000-client loopback row in the
+scaling table: that run used 24 entities and an earlier build on loopback.
+
+Raw reports:
+[`docs/benchmarks/wan-2000-load.json`](benchmarks/wan-2000-load.json),
+[`docs/benchmarks/wan-2000-server-summary.json`](benchmarks/wan-2000-server-summary.json),
+the per-second
+[`docs/benchmarks/wan-2000-server-status.jsonl`](benchmarks/wan-2000-server-status.jsonl),
+the client
+[`client live timeline`](benchmarks/wan-2000-client-live.jsonl) and the
+[`pidstat CPU samples`](benchmarks/wan-2000-pidstat.txt).
+The server summary is derived from journald status lines because the live
+service has no final server report.
+
+### How the per-session control works
 
 Each session records the sequence, bytes and send time of every datagram. The
 client's ACK bitmap resolves delivered and lost packets. The server keeps an
@@ -133,16 +341,23 @@ snapshot uses one pacing token and sends its fragments back-to-back.
 | ---: | ---: | ---: | ---: |
 | 64 | 19.2 Hz | 20.8 / 21 ms | — |
 | 2,000 | 19.1 Hz | 22.4 / 23 ms | 97.8 Mbit/s |
+| 2,000 game, real WAN + 5% loss | 2.39 Hz harness (2.83 steady) | 153.2 / 227 ms | 137.2 Mbit/s |
 | 8,000 | 18.7 Hz | 37.2 / 74 ms | 386.6 Mbit/s |
-| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | **≈278 Mbit/s lifetime average** |
+| **8,192** | **17.44 Hz** | **69.5 / 145 ms** | **839 MB, 23 s, 92.3% deltas** |
+| 8,192 (earlier) | 18.55 Hz | 57.4 / 99 ms | 2.09 GB, 60 s lifetime |
 | 200 (game mode) | 19.1 Hz | 20.8 / 21 ms | — |
 
-The 64/2,000/8,000 rows are earlier builds of the same code; their egress is
-the server's cumulative counter at the end of the load. The 8,192 row is the
-final compact run. The game-mode row is a smaller game run. The RTT is the
+The 64, loopback 2,000 and 8,000 rows are earlier builds of the same code; their egress is
+the server's cumulative counter at the end of the load. The 17.44 Hz row is the
+current compact build; the 18.55 Hz row is the earlier pre-delta run. The
+game-mode row is a smaller game run. The RTT is the
 client's ping interval plus the server's queueing delay. The load process polls
 each socket every 20 ms, so 20 ms is the floor; the rise at 8,192 is CPU and
 queueing on one PC.
+
+The real-WAN game row is not a like-for-like comparison with the loopback rows.
+It used 48 entities, 4 snapshot threads and a real Internet path, and it failed
+the 15 Hz bar. It records the current live shard's limit for that profile.
 
 ### Protocol-8 mixed 8k profile — supported limit
 
@@ -150,8 +365,9 @@ The 8,000-client mixed test with two real LARP clients is supported at **9
 entities per snapshot and 16 snapshot threads** on one host. This is a
 single-host test profile, not a protocol limit.
 
-Measured 2026-12-11. The 9/16 report is in `praetor-net/out/cap9-*.json` and the
-prior 8/16 report is in `praetor-net/out/pass8e16t/`.
+Measured 2026-12-11. The 9/16, 10/16 and 24/8 reports are in
+`docs/benchmarks/`. The 8/16 baseline is a local observation; its report is not
+archived.
 
 | Profile | Entities | Snapshot threads | Synced | Snapshot rate | Peak egress | Meets mixed requirement? |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -245,50 +461,65 @@ Compact snapshot at 24 players:
 
 ```text
 payload     26 + 24 × 11                 = 290 B
-record      290 + 33                     = 323 B
-UDP/IPv4    323 + 28                     = 351 B
-per second  8,192 × 20 × 351             ≈ 57.5 MB/s = 460 Mbit/s
+record      290 + 37                     = 327 B
+UDP/IPv4    327 + 28                     = 355 B
+per second  8,192 × 20 × 355             ≈ 58.2 MB/s = 465 Mbit/s
 ```
 
-The measured average was below the 460 Mbit/s theoretical figure because the
-average visible count was below 24. The server's `mbps_out` is a cumulative
-running average, not an instantaneous peak. The final 60 s lifetime average was
-about 278 Mbit/s including the idle tail after the clients stopped.
+The measured average was below the 465 Mbit/s theoretical figure because the
+average visible count was below 24 and many frames were deltas. The server's
+`mbps_out` is a cumulative running average, not an instantaneous peak. The
+current 23 s run averaged about 292 Mbit/s, including its 3 s idle tail.
 
 Input at 10 Hz:
 
 ```text
 payload     29 B
-record      29 + 33                      = 62 B
-UDP/IPv4    62 + 28                      = 90 B
-per second  8,192 × 10 × 90              ≈ 7.4 MB/s = 59 Mbit/s
+record      29 + 37                      = 66 B
+UDP/IPv4    66 + 28                      = 94 B
+per second  8,192 × 10 × 94              ≈ 7.7 MB/s = 61.6 Mbit/s
 ```
 
-Total steady traffic is therefore about 520 Mbit/s of UDP payload plus headers.
+Total steady traffic is therefore about 527 Mbit/s of UDP payload plus headers.
 A 1 Gbit link can carry this profile only with little headroom; a 10 Gbit link
 or multiple shards leaves room for bursts and retransmits.
 
 ## What limits this run
 
-* One packet thread per shard. It must decrypt about 82k inputs/s and run the
-  world; at 8,192 it is the next bottleneck.
-* The client swarm is one process on the same PC and competes for the same
-  cores. 16 threads poll 512 sockets each.
-* Windows loopback has no packet loss. The new test injects loss and jitter in
-  `pnet-load`; it does not test a real WAN, NAT or a congested uplink.
-* ML-KEM handshakes are CPU-heavy. 8,192 inits complete in the connect phase;
-  an Internet join storm needs admission control.
+* In the 8k runs, one packet thread per shard must decrypt about 82k inputs/s
+  and run the world; at 8,192 it is the next bottleneck.
+* At 2,000 game clients the live 4-thread shard delivered 3.31 Hz per client.
+  The measured snapshot pass reached 133 ms and the event-loop lag reached 195
+  ms, while the process used about one CPU core. The packet/snapshot loop is
+  the limit, not the 20 Hz target alone.
+* The 2,000-client join storm took 65 s with 32 load threads and 5% loss. The
+  server rejected 0 joins; the ramp is a client-thread and path-loss limit, not
+  admission control.
+* In the 8k runs, the client swarm is one process on the same PC and competes
+  for the same cores. 16 threads poll 512 sockets each.
+* The 8k path is Windows loopback with no packet loss. The 2k path is a real
+  WAN, but both add client-side loss and jitter in `pnet-load`; neither uses
+  tc/netem, a congested uplink or NAT emulation.
+* ML-KEM handshakes are CPU-heavy. The 8k run completes 8,192 inits in the
+  connect phase; the 2k real-WAN run took 65 s. An Internet join storm needs
+  admission control.
 
 ## Honest caveats
 
-* Loopback with client-side simulated loss and jitter. No real WAN, NAT,
-  Wi-Fi, mobile path or uplink congestion.
+* The 8,192 runs are loopback with client-side simulated loss and jitter. The
+  2,000 run uses a real WAN, but its loss and jitter are still injected inside
+  `pnet-load`; neither run uses tc/netem, a congested access link or a mobile
+  path. Real path loss is in addition to the injected 5%.
 * The 8k tick rate is below 30 Hz during the loaded phase, even with 16 snapshot
   threads. The packet thread and one host remain the limit.
 * Synthetic bots, not human players and not a real game client.
-* 20 s steady phase, not a multi-hour soak.
-* One machine. A dedicated server with more cores can run more shards; the
-  result does not prove what a specific VPS can do.
+* The 8k steady phase is 20 s. The 2k run has an 83 s window with all 2,000
+  sessions. Neither is a multi-hour soak.
+* The 8k runs use one machine. The 2k run uses a local PC and a VPS, but one
+  synthetic load process still drives every client.
+* The 2k server counters come from a temporary per-second status stream; the
+  live service has no final server report, and its `cpu_pct` status field read
+  0.0. The CPU figures above come from `pidstat`; the samples are linked above.
 * The server binary is a network test bed, not a full game server. It implements
   the transport and the sync loop; game rules, accounts and anti-cheat remain
   in the host application.
@@ -315,3 +546,14 @@ pnet-load --server 127.0.0.1:39515 --clients 8192 --threads 16 --seconds 25 `
 Check `flow_loss_pct_avg`, `flow_rate_hz_avg`, `flow_paced`, `tick_hz_actual`
 and `snapshot_pass_max_ms` in the server report. The load report is the source
 for delivered snapshot rate and client errors.
+
+The real-WAN 2,000 test is:
+
+```bash
+pnet-load --server <official-host>:49251 --public-key <official-server.pub> \
+  --clients 2000 --threads 32 --seconds 150 --protocol game --rate 10 \
+  --loss-pct 5 --jitter-ms 30 --report out/wan-2000-load.json
+```
+
+The live unit must not use `--quiet` while this runs. Restore it afterwards.
+Use the deployed `server.pub`; do not substitute a locally generated key.

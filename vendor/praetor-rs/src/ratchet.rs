@@ -39,13 +39,7 @@ impl SendRatchet {
             return Err(Error::Range);
         }
         let key = derive_record_key(&chain, 0);
-        Ok(Self {
-            chain,
-            key,
-            interval,
-            index: 0,
-            epoch: 0,
-        })
+        Ok(Self { chain, key, interval, index: 0, epoch: 0 })
     }
 
     pub fn epoch(&self) -> u32 {
@@ -95,13 +89,7 @@ impl RecvRatchet {
         }
         let mut chains = HashMap::new();
         chains.insert(0, chain);
-        Ok(Self {
-            chains,
-            keys: HashMap::new(),
-            interval,
-            lookahead,
-            index: 0,
-        })
+        Ok(Self { chains, keys: HashMap::new(), interval, lookahead, index: 0 })
     }
 
     fn chain_at(&mut self, epoch: u32) -> [u8; 32] {

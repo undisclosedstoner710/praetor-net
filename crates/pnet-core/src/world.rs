@@ -598,6 +598,63 @@ impl Frame {
         nearby_from(&self.players, &self.grid, slot, radius_m, cap)
     }
 
+    /// Build the compact snapshot as a value, for delta encoding and for an
+    /// optional compression pass. It uses the same ordering and quantisation
+    /// as [`Frame::snapshot_into`].
+    pub fn snapshot_view(
+        &self,
+        slot: u32,
+        radius_m: f32,
+        cap: usize,
+        now_ms: u64,
+    ) -> Option<crate::proto::Snapshot> {
+        let me = self.get(slot)?;
+        let mut entities = Vec::with_capacity(cap.min(crate::proto::MAX_ENTITIES));
+        let reach = (radius_m / CELL_M).ceil() as i32 + 1;
+        let (cx, cz) = cell_of(me.pos[0], me.pos[2]);
+        'outer: for gz in (cz as i32 - reach)..=(cz as i32 + reach) {
+            if gz < 0 || gz >= GRID_DIM as i32 {
+                continue;
+            }
+            for gx in (cx as i32 - reach)..=(cx as i32 + reach) {
+                if gx < 0 || gx >= GRID_DIM as i32 {
+                    continue;
+                }
+                for other in &self.grid[gz as usize * GRID_DIM + gx as usize] {
+                    if *other == slot {
+                        continue;
+                    }
+                    let Some(p) = self.players[*other as usize].as_ref() else {
+                        continue;
+                    };
+                    let dx = p.pos[0] - me.pos[0];
+                    let dy = p.pos[1] - me.pos[1];
+                    let dz = p.pos[2] - me.pos[2];
+                    if dx * dx + dz * dz > radius_m * radius_m {
+                        continue;
+                    }
+                    entities.push(crate::proto::Entity {
+                        slot: *other as u16,
+                        dx: crate::proto::quantize_cm(dx),
+                        dy: crate::proto::quantize_cm(dy),
+                        dz: crate::proto::quantize_cm(dz),
+                        yaw: crate::proto::quantize_yaw(p.yaw),
+                        flags: gait(p.flags),
+                    });
+                    if entities.len() >= cap.min(crate::proto::MAX_ENTITIES) {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        Some(crate::proto::Snapshot {
+            tick: self.tick as u32,
+            server_ms: now_ms,
+            self_pos: me.pos,
+            entities,
+        })
+    }
+
     /// Vehicles near the receiver, nearest first and capped. The receiver's own
     /// vehicle is pinned first. Positions are protocol-8 (x/y ground, z up).
     pub fn nearby_vehicles(

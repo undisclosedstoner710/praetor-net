@@ -53,11 +53,7 @@ struct CounterWindow {
 
 impl CounterWindow {
     fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            seen: HashSet::new(),
-            order: VecDeque::new(),
-        }
+        Self { capacity, seen: HashSet::new(), order: VecDeque::new() }
     }
 
     fn accept(&mut self, counter: u64) -> Result<()> {
@@ -198,10 +194,7 @@ impl BoltChannel {
             return Ok(ReceivedRef::Padding);
         }
         if view.frag_count == 1 {
-            return Ok(ReceivedRef::Complete {
-                msg_id: view.msg_id,
-                data: view.payload,
-            });
+            return Ok(ReceivedRef::Complete { msg_id: view.msg_id, data: view.payload });
         }
         let cell = Cell {
             kind: view.kind,
@@ -212,10 +205,7 @@ impl BoltChannel {
             payload: view.payload.to_vec(),
         };
         match self.assembler.push(&cell)? {
-            None => Ok(ReceivedRef::Fragment {
-                kind: view.kind,
-                msg_id: view.msg_id,
-            }),
+            None => Ok(ReceivedRef::Fragment { kind: view.kind, msg_id: view.msg_id }),
             Some((msg_id, data)) => Ok(ReceivedRef::Assembled { msg_id, data }),
         }
     }
@@ -225,10 +215,9 @@ impl BoltChannel {
         match self.receive_ref(wire)? {
             ReceivedRef::Padding => Ok(Received::Padding),
             ReceivedRef::Fragment { kind, msg_id } => Ok(Received::Fragment { kind, msg_id }),
-            ReceivedRef::Complete { msg_id, data } => Ok(Received::Complete {
-                msg_id,
-                data: data.to_vec(),
-            }),
+            ReceivedRef::Complete { msg_id, data } => {
+                Ok(Received::Complete { msg_id, data: data.to_vec() })
+            }
             ReceivedRef::Assembled { msg_id, data } => Ok(Received::Complete { msg_id, data }),
         }
     }

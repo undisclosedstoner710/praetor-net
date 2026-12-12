@@ -3,13 +3,13 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use serde_json::json;
 use praetor::aead::SealKey;
 use praetor::bolt::{BoltChannel, BOLT_OVERHEAD};
 use praetor::fast::{FastChannel, FAST_OVERHEAD};
 use praetor::handshake;
 use praetor::pmarine::{PmarineChannel, PmarineKey, CELL_OVERHEAD};
 use praetor::wire::{Received, ReceivedRef, SecureChannel};
-use serde_json::json;
 
 fn rate(iters: usize, mut f: impl FnMut()) -> f64 {
     for _ in 0..3 {

@@ -1,26 +1,51 @@
 # Benchmark reports
 
-These are the raw JSON reports from the final 8,192-client compact runs.
+These are the reports from the 8,192-client compact runs and the 2,000-client
+real-WAN game run.
 
 | File | Source |
 | --- | --- |
-| [`load-8192-final.json`](load-8192-final.json) | `pnet-load` loopback headline |
+| [`load-8192-delta.json`](load-8192-delta.json) | `pnet-load` current build with cookies and delta snapshots |
+| [`server-8192-delta.json`](server-8192-delta.json) | `pnet-server` for the current build |
+| [`load-8192-final.json`](load-8192-final.json) | `pnet-load` earlier loopback headline |
 | [`server-8192-final.json`](server-8192-final.json) | `pnet-server` loopback headline |
 | [`wan-8192-load.json`](wan-8192-load.json) | `pnet-load` with 5% loss and 30 ms jitter |
 | [`wan-8192-server.json`](wan-8192-server.json) | `pnet-server` for the impaired run |
+| [`wan-2000-load.json`](wan-2000-load.json) | `pnet-load` over the public Internet with 5% loss and 30 ms jitter |
+| [`wan-2000-server-summary.json`](wan-2000-server-summary.json) | Live-shard counters derived from journald status (no final report) |
+| [`wan-2000-server-status.jsonl`](wan-2000-server-status.jsonl) | Raw per-second live-shard status lines |
+| [`wan-2000-client-live.jsonl`](wan-2000-client-live.jsonl) | Raw `pnet-load` live samples (150 one-second rows) |
+| [`wan-2000-pidstat.txt`](wan-2000-pidstat.txt) | Raw server process CPU samples |
+| [`load-8192-summary.json`](load-8192-summary.json) | Derived summary of the four open and token 8,192-client handshake runs |
+| [`mixed-8k-9e16t-load.json`](mixed-8k-9e16t-load.json) | 8k mixed, 9 entities, 16 threads: 15.43 Hz |
+| [`mixed-8k-10e16t-load.json`](mixed-8k-10e16t-load.json) | 8k mixed, 10 entities, 16 threads: 9.01 Hz |
+| [`mixed-8k-24e8t-load.json`](mixed-8k-24e8t-load.json) | 8k mixed, 24 entities, 8 threads: 3,082 synced |
+
+## Load report fields
+
+`pnet-load` reports per-client handshake time as `handshake_avg_ms`,
+`handshake_p50_ms`, `handshake_p95_ms` and `handshake_max_ms`. The clock starts
+when the client sends its init and stops at the first Welcome the load loop
+reads, so the wait for the next tick is included. `rtt_p50_ms` is the median
+RTT, and `snapshot_hz_p50` is the median per-client snapshot rate (the mean is
+`snapshot_hz`).
 
 ## Run
 
 ```bash
 pnet-server serve --key keys/server.key --port 39501 \
   --sessions 8192 --snap-threads 8 --protocol compact \
-  --radius 80 --entities 24 --seconds 60 \
-  --report out/server-8192-final.json
+  --radius 80 --entities 24 --seconds 23 \
+  --report out/server-8192-delta.json
 
 pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
   --clients 8192 --threads 16 --protocol compact \
-  --seconds 20 --rate 10 --report out/load-8192-final.json
+  --seconds 20 --rate 10 --report out/load-8192-delta.json
 ```
+
+The server lifetime is 23 s for a 20 s load. A 60 s lifetime keeps sending
+snapshots to sessions until the 20 s idle timeout; that tail is mostly keyframes
+and lowers the reported delta share without showing an ACK problem.
 
 ## WAN-loss run
 
@@ -41,22 +66,37 @@ Result: 8,192/8,192 welcomed and synced, 16.66 Hz delivered, 0 client errors,
 under load and 30 Hz after it. See [`docs/CAPACITY.md`](../CAPACITY.md) for the
 full table and the controller description.
 
+## 2,000-client real-WAN run
+
+This run used the live official shard over the public Internet. It failed the
+15 Hz bar: all 2,000 clients were welcomed, 1,909 synced (95.45%), and the
+client averaged 2.39 Hz over the harness run (2.83 Hz after the 65 s join
+ramp). The server delivered 3.31 Hz per client over the steady window. See
+[`docs/CAPACITY.md`](../CAPACITY.md) for the full result and caveats.
+
+```bash
+pnet-load --server <official-host>:49251 --public-key <official-server.pub> \
+  --clients 2000 --threads 32 --seconds 150 --protocol game --rate 10 \
+  --loss-pct 5 --jitter-ms 30 --report out/wan-2000-load.json
+```
+
 ## Environment
 
 - Windows, 32 logical cores, 64 GB RAM
 - Rust release build, thin LTO
-- One server process and one load process on the same PC
-- `127.0.0.1` loopback
+- 8,192 runs: one server process and one load process on the same PC, loopback
+- 2,000 run: local load process to the live official VPS shard over the public Internet
 
 ## Headline
 
-- 8,192 created, welcomed and synced
-- 18.554 snapshots per second per client
-- 57.4 ms average RTT, 99 ms p95
-- 3,039,889 client snapshots, 6,439,868 server snapshots
-- 1,600,955 inputs
+- 8,192 created, welcomed and synced (current build)
+- 17.442 snapshots per second per client (p05 17.05)
+- 69.5 ms average RTT, 145 ms p95
+- 2,857,735 client snapshots, 3,141,713 server snapshots (92.3% deltas)
+- 1,600,803 inputs
 - 0 client errors, 0 server send/receive errors, 0 protocol violations
-- 34 ms maximum snapshot pass, 115 ms maximum event-loop lag
+- 28 ms maximum snapshot pass, 100 ms maximum event-loop lag
+- 23 s server lifetime, 839 MB out and 192.4 MB in
 
 ## Caveats
 

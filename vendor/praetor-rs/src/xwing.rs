@@ -5,7 +5,9 @@
 //! `ct = mlkem_ct (1088) || x25519_ephemeral_pk (32)`
 //! `ss = SHA3-256(label || ss_m || ss_x || ct_x || pk_x)`
 
-use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey};
+use libcrux_ml_kem::mlkem768::{
+    self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey,
+};
 use libcrux_ml_kem::{ENCAPS_SEED_SIZE, KEY_GENERATION_SEED_SIZE};
 use rand_core::OsRng;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -102,7 +104,8 @@ pub fn decapsulate_with_pk(ct: &[u8], sk: &[u8], pk_x: &[u8; 32]) -> Result<[u8;
     if ct.len() != XWING_CT_BYTES || sk.len() != XWING_SK_BYTES {
         return Err(Error::Malformed);
     }
-    let ct_m = MlKem768Ciphertext::try_from(&ct[..MLKEM_CT_BYTES]).map_err(|_| Error::Malformed)?;
+    let ct_m = MlKem768Ciphertext::try_from(&ct[..MLKEM_CT_BYTES])
+        .map_err(|_| Error::Malformed)?;
     let dk = MlKem768PrivateKey::try_from(&sk[..MLKEM_SK_BYTES]).map_err(|_| Error::Key)?;
 
     let mut ct_x = [0u8; 32];

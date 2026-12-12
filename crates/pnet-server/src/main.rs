@@ -1,16 +1,51 @@
 //! `pnet-server` — Praetor Net game server entry point.
+//!
+//! The `game` protocol runs the same authoritative LeonidaMP core as the legacy
+//! listener. Praetor carries its protocol-8 messages, so accounts, characters,
+//! moderation, anti-cheat, vehicles, NPCs and data-only mods keep their behavior.
 
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use clap::{Parser, Subcommand};
+use parking_lot::Mutex;
 use pnet_core::client::Protocol;
 use pnet_core::crypto;
+use pnet_core::game_backend::GameBackend;
+use pnet_core::handoff::{EntitySnapshot, HandoffManager, ShardId};
+use pnet_core::handoff_transport;
+use pnet_core::metrics::Metrics;
+use pnet_core::rendezvous::Registry;
 use pnet_core::server::{HeartbeatConfig, Server, ServerConfig};
+
+#[path = "legacy/admin.rs"]
+mod admin;
+#[path = "legacy/auth.rs"]
+mod auth;
+mod backend;
+#[path = "legacy/charstore.rs"]
+mod charstore;
+#[path = "legacy/database.rs"]
+mod database;
+mod metrics_http;
+#[path = "legacy/mods.rs"]
+mod mods;
+#[path = "legacy/npc.rs"]
+mod npc;
+#[path = "legacy/protocol.rs"]
+mod protocol;
+#[path = "legacy/state.rs"]
+mod state;
+
+use backend::{apply_mod_vehicles, LeonidaBackend};
 
 #[derive(Parser)]
 #[command(
@@ -35,6 +70,18 @@ enum Command {
         #[arg(long, default_value = "keys")]
         out: PathBuf,
     },
+    /// Create an Ed25519 secret/public keypair for shard-to-shard handoff.
+    HandoffKeygen {
+        #[arg(long, default_value = "keys/handoff")]
+        out: PathBuf,
+    },
+    /// Serve the shard rendezvous registry (register, heartbeat, lookup).
+    Rendezvous {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 39080)]
+        port: u16,
+    },
     /// Issue a signed, expiring join token. Print it to stdout.
     Token {
         #[arg(long, default_value = "keys/join.key")]
@@ -56,15 +103,18 @@ struct ServeArgs {
     port: u16,
     #[arg(long, default_value = "keys/server.key")]
     key: PathBuf,
-    /// compact (high-scale sync) or game (full game-protocol bincode).
-    #[arg(long, default_value = "compact")]
+    /// compact (high-scale sync) or game (full LeonidaMP protocol).
+    #[arg(long, default_value = "game")]
     protocol: String,
-    #[arg(long, default_value_t = 8192)]
+    #[arg(long, default_value_t = 2048)]
     sessions: usize,
     #[arg(long, default_value_t = 30)]
     tick_hz: u32,
     #[arg(long, default_value_t = 20)]
     snapshot_hz: u32,
+    /// Offer the optional snapshot compressor to clients that advertise it.
+    #[arg(long)]
+    compress_snapshots: bool,
     #[arg(long, default_value_t = 80.0)]
     radius: f32,
     #[arg(long, default_value_t = 24)]
@@ -86,7 +136,7 @@ struct ServeArgs {
     /// Stop after this many seconds and write the report. 0 runs forever.
     #[arg(long, default_value_t = 0)]
     seconds: u64,
-    #[arg(long, default_value = "Praetor Net")]
+    #[arg(long, default_value = "LeonidaMP Official")]
     name: String,
     #[arg(long)]
     report: Option<PathBuf>,
@@ -112,9 +162,9 @@ struct ServeArgs {
     /// Public IP and UDP port written to the registry.
     #[arg(long)]
     public_address: Option<String>,
-    #[arg(long, default_value = "Test-Praetor")]
+    #[arg(long, default_value = "Official")]
     region: String,
-    #[arg(long, default_value = "Praetor Net")]
+    #[arg(long, default_value = "LeonidaMP Official")]
     registry_name: String,
     /// Version shown in the master list. Defaults to the pnet-server version.
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
@@ -125,9 +175,71 @@ struct ServeArgs {
     public_key: Option<PathBuf>,
     #[arg(long, default_value_t = 30)]
     master_interval: u64,
+    /// JSON progression backup. The official server uses /opt/leonidamp/data/progression.json.
+    #[arg(long, default_value = "progression.json")]
+    progression: PathBuf,
+    /// MariaDB/MySQL URL for account characters. Also LEONIDAMP_DATABASE_URL.
+    #[arg(long)]
+    database_url: Option<String>,
+    /// Data-only JSON mods. Each may add welcome text and fixed vehicle spawns.
+    #[arg(long, default_value = "mods")]
+    mods_dir: PathBuf,
+    /// Comma-separated names that get admin menus. Never taken from a client.
+    #[arg(long, default_value = "")]
+    admins: String,
+    #[arg(long, default_value_t = 0)]
+    starting_balance: i64,
+    /// Anti-cheat violations inside the window that kick a player. 0 logs only.
+    #[arg(long, default_value_t = 5)]
+    ac_strikes: u32,
+    #[arg(long, default_value_t = 60)]
+    ac_window_seconds: u64,
+    #[arg(long, default_value_t = 30)]
+    vehicle_orphan_seconds: u64,
+    #[arg(long, default_value_t = 60.0)]
+    voice_range: f32,
+    /// Serve Prometheus `/metrics` on a loopback port. Needs the admin token.
+    #[arg(long)]
+    metrics: bool,
+    #[arg(long, default_value = "127.0.0.1")]
+    metrics_bind: String,
+    #[arg(long, default_value_t = 39003)]
+    metrics_port: u16,
+    /// Loopback admin and account API. Keep this off the public interface.
+    #[arg(long, default_value = "127.0.0.1")]
+    admin_bind: String,
+    #[arg(long, default_value_t = 39002)]
+    admin_port: u16,
+    #[arg(long, default_value = "logs/admin-audit.log")]
+    audit_log: PathBuf,
+    /// Serve shard-to-shard handoff on this TCP control port. Off by default.
+    #[arg(long)]
+    handoff_port: Option<u16>,
+    /// Bind address for the handoff control listener.
+    #[arg(long, default_value = "127.0.0.1")]
+    handoff_bind: String,
+    /// This shard id. Required with --handoff-port.
+    #[arg(long)]
+    handoff_shard: Option<u32>,
+    /// Ed25519 secret (32 raw bytes) used to sign exports from this shard.
+    #[arg(long)]
+    handoff_key: Option<PathBuf>,
+    /// Trusted source shard and Ed25519 public key (32 raw bytes), as
+    /// SHARD_ID=PATH. Repeat for more than one source shard.
+    #[arg(long = "handoff-trust", value_name = "SHARD_ID=PATH")]
+    handoff_trust: Vec<String>,
+    /// Append each committed handoff entity to this JSON Lines file.
+    #[arg(long)]
+    handoff_report: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let cli = Cli::parse();
     match cli.command {
         Command::Keygen { out } => {
@@ -142,6 +254,24 @@ fn main() -> Result<()> {
             let (public, secret) = crypto::join_keygen(&out)?;
             println!("join public: {}", public.display());
             println!("join secret: {}", secret.display());
+            Ok(())
+        }
+        Command::HandoffKeygen { out } => {
+            let (secret, public) = pnet_core::handoff::keygen()?;
+            let key_path = out.with_extension("key");
+            let public_path = out.with_extension("pub");
+            if let Some(parent) = key_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
+            }
+            std::fs::write(&key_path, secret)
+                .with_context(|| format!("write {}", key_path.display()))?;
+            std::fs::write(&public_path, public)
+                .with_context(|| format!("write {}", public_path.display()))?;
+            println!("secret: {}", key_path.display());
+            println!("public: {}", public_path.display());
             Ok(())
         }
         Command::Token {
@@ -160,8 +290,158 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Rendezvous { bind, port } => run_rendezvous(&bind, port),
         Command::Serve(args) => run(args),
     }
+}
+
+/// Small blocking HTTP registry. It uses the same request handler as the unit
+/// tests, so the lookup rules are tested without sockets.
+fn run_rendezvous(bind: &str, port: u16) -> Result<()> {
+    use tiny_http::{Header, Response, Server};
+
+    let address: IpAddr = bind.parse().context("invalid rendezvous bind")?;
+    let server = Server::http((bind, port)).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if let Some(local) = server.server_addr().to_ip() {
+        tracing::info!("rendezvous registry listening on http://{local}");
+    } else {
+        tracing::info!("rendezvous registry listening on {bind}:{port}");
+    }
+    let _ = address;
+    let json =
+        Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).expect("static header");
+    let mut registry = Registry::new();
+    let mut next_prune = now_ms() + 30_000;
+    for mut request in server.incoming_requests() {
+        let mut body = Vec::new();
+        let _ = request.as_reader().read_to_end(&mut body);
+        let now = now_ms();
+        if now >= next_prune {
+            registry.prune(now, 60_000);
+            next_prune = now + 30_000;
+        }
+        let method = request.method().as_str().to_string();
+        let path = request.url().to_string();
+        let (status, reply) =
+            pnet_core::rendezvous::handle_http(&method, &path, &body, now, &mut registry);
+        let _ = request.respond(
+            Response::from_string(reply)
+                .with_status_code(status)
+                .with_header(json.clone()),
+        );
+    }
+    Ok(())
+}
+
+fn read_handoff_key(path: &Path) -> Result<[u8; 32]> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read handoff key {}", path.display()))?;
+    bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "handoff key {} must be exactly 32 raw bytes",
+            path.display()
+        )
+    })
+}
+
+fn start_handoff(args: &ServeArgs) -> Result<()> {
+    let any = args.handoff_port.is_some()
+        || args.handoff_shard.is_some()
+        || args.handoff_key.is_some()
+        || !args.handoff_trust.is_empty()
+        || args.handoff_report.is_some();
+    if !any {
+        return Ok(());
+    }
+    let port = args
+        .handoff_port
+        .context("--handoff-port is required for handoff options")?;
+    let shard = args
+        .handoff_shard
+        .context("--handoff-port needs --handoff-shard")?;
+    let bind: IpAddr = args
+        .handoff_bind
+        .parse()
+        .context("invalid --handoff-bind address")?;
+    let listener = TcpListener::bind(SocketAddr::new(bind, port))
+        .with_context(|| format!("bind handoff transport on {bind}:{port}"))?;
+    let signing_key = args
+        .handoff_key
+        .as_deref()
+        .map(read_handoff_key)
+        .transpose()?;
+    let mut trusted = Vec::new();
+    for entry in &args.handoff_trust {
+        let (source, path) = entry
+            .split_once('=')
+            .with_context(|| format!("--handoff-trust {entry} must be SHARD_ID=PATH"))?;
+        let source: u32 = source
+            .parse()
+            .with_context(|| format!("invalid trusted shard id in {entry}"))?;
+        if trusted.iter().any(|(shard, _)| *shard == ShardId(source)) {
+            bail!("duplicate trusted source shard {source}");
+        }
+        trusted.push((ShardId(source), read_handoff_key(Path::new(path))?));
+    }
+    let on_commit: Option<handoff_transport::CommitHook> =
+        args.handoff_report.as_ref().map(|path| {
+            let path = path.clone();
+            let hook: handoff_transport::CommitHook =
+                std::sync::Arc::new(move |entity: EntitySnapshot| {
+                    let line = serde_json::json!({"event": "handoff_committed", "entity": entity});
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        Ok(mut file) => {
+                            if let Err(error) = writeln!(file, "{line}") {
+                                tracing::warn!("write handoff report {}: {error}", path.display());
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!("open handoff report {}: {error}", path.display());
+                        }
+                    }
+                });
+            hook
+        });
+    let local = listener
+        .local_addr()
+        .context("handoff listener local address")?;
+    tracing::info!("handoff transport shard-{shard} on tcp://{local}");
+    handoff_transport::start(
+        listener,
+        HandoffManager::new(ShardId(shard)),
+        signing_key,
+        trusted,
+        on_commit,
+    );
+    Ok(())
+}
+
+fn env_token(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn database_url(args: &ServeArgs) -> Option<String> {
+    args.database_url
+        .clone()
+        .or_else(|| std::env::var("LEONIDAMP_DATABASE_URL").ok())
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
 }
 
 fn run(args: ServeArgs) -> Result<()> {
@@ -172,56 +452,7 @@ fn run(args: ServeArgs) -> Result<()> {
             pnet_core::world::SLOT_COUNT
         );
     }
-    let heartbeat = match args.master_url.clone() {
-        Some(master_url) => {
-            let token = if args.master_token.trim().is_empty() {
-                std::env::var("PNET_MASTER_TOKEN").unwrap_or_default()
-            } else {
-                args.master_token.clone()
-            };
-            if token.trim().is_empty() {
-                bail!("--master-url needs --master-token or PNET_MASTER_TOKEN");
-            }
-            let address = args
-                .public_address
-                .clone()
-                .context("--master-url needs --public-address (IP:port)")?;
-            address
-                .parse::<SocketAddr>()
-                .context("--public-address must be an IP and port")?;
-            let public_key_path = args
-                .public_key
-                .clone()
-                .unwrap_or_else(|| args.key.with_file_name("server.pub"));
-            let public_key = std::fs::read(&public_key_path)
-                .with_context(|| format!("read pinned public key {}", public_key_path.display()))?;
-            if public_key.len() != pnet_core::crypto::SERVER_PK_LEN {
-                bail!(
-                    "pinned public key must be {} bytes, got {}",
-                    pnet_core::crypto::SERVER_PK_LEN,
-                    public_key.len()
-                );
-            }
-            let official_token = if args.master_official_token.trim().is_empty() {
-                std::env::var("LEONIDAMP_MASTER_OFFICIAL_TOKEN").unwrap_or_default()
-            } else {
-                args.master_official_token.clone()
-            };
-            Some(HeartbeatConfig {
-                master_url,
-                token,
-                address,
-                name: args.registry_name.clone(),
-                region: args.region.clone(),
-                interval_secs: args.master_interval,
-                official_token: (!official_token.trim().is_empty()).then_some(official_token),
-                version: args.registry_version.clone(),
-                transport: "pnet".into(),
-                public_key: BASE64.encode(public_key),
-            })
-        }
-        None => None,
-    };
+    let heartbeat = build_heartbeat(&args)?;
     let secret = crypto::load_secret(&args.key)?;
     let join_public_key = match &args.join_public_key {
         Some(path) => Some(crypto::load_join_public(path)?),
@@ -237,12 +468,137 @@ fn run(args: ServeArgs) -> Result<()> {
             "a non-loopback bind needs --join-public-key PATH; use --allow-open only for a deliberate open test shard"
         );
     }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let flag = shutdown.clone();
+        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+            .context("install shutdown handler")?;
+    }
+
+    let mut initial_core = state::Core::new(args.name.clone(), args.starting_balance);
+    initial_core.set_admins(&args.admins);
+    initial_core.set_snapshot_hz(args.snapshot_hz.clamp(1, 60) as u16);
+    initial_core.set_vehicle_orphan_ms(args.vehicle_orphan_seconds.saturating_mul(1_000));
+    initial_core.set_ac(
+        args.ac_strikes,
+        args.ac_window_seconds.saturating_mul(1_000),
+    );
+    initial_core
+        .load_progression(&args.progression)
+        .map_err(|error| anyhow::anyhow!("could not load progression: {error}"))?;
+
+    let mut auth_db: Option<database::Database> = None;
+    let mut auth_cache: Option<Arc<Mutex<auth::SessionCache>>> = None;
+    if let Some(url) = database_url(&args) {
+        let mut connected = None;
+        for attempt in 1..=5 {
+            match database::Database::connect(&url) {
+                Ok(database) => {
+                    connected = Some(database);
+                    break;
+                }
+                Err(error) if attempt < 5 => {
+                    tracing::warn!("character database attempt {attempt}/5 failed: {error}");
+                    thread::sleep(Duration::from_secs(1));
+                }
+                Err(error) => {
+                    tracing::warn!("character database unavailable: {error}");
+                }
+            }
+        }
+        let Some(database) = connected else {
+            bail!("character database is configured but unavailable; refusing name-based joins");
+        };
+        let characters = database
+            .load_all_characters()
+            .context("load character rows")?;
+        let sessions = database
+            .load_active_sessions(now_ms())
+            .context("load active sessions")?;
+        tracing::info!(
+            "character database {}: {} character row(s), {} active session(s)",
+            database.label(),
+            characters.len(),
+            sessions.len()
+        );
+        let cache = Arc::new(Mutex::new(auth::SessionCache::from_stored(sessions)));
+        initial_core.set_character_store(
+            characters,
+            charstore::CharacterStore::start(database.clone()),
+        );
+        auth_db = Some(database);
+        auth_cache = Some(cache);
+    } else {
+        tracing::info!("character database: not configured, using progression.json");
+    }
+
+    let core = Arc::new(Mutex::new(initial_core));
+    let manifests = mods::load(&args.mods_dir);
+    apply_mod_vehicles(&core, &manifests);
+
+    let admin_token = env_token(&[
+        "LEONIDAMP_SERVER_TOKEN",
+        "LEONIDAMP_ADMIN_TOKEN",
+        "EAGLE_EYE_SERVER_TOKEN",
+        "EAGLE_EYE_ADMIN_TOKEN",
+    ]);
+    if auth_db.is_some() && admin_token.is_none() {
+        bail!("accounts need the admin API for logins; set LEONIDAMP_SERVER_TOKEN");
+    }
+    let metrics = Arc::new(Metrics::default());
+    if args.metrics {
+        let token = admin_token
+            .clone()
+            .context("--metrics needs LEONIDAMP_SERVER_TOKEN (the admin token)")?;
+        metrics_http::start(
+            &args.metrics_bind,
+            args.metrics_port,
+            token,
+            metrics.clone(),
+        )
+        .context("start metrics endpoint")?;
+    }
+    if let Some(token) = admin_token {
+        if !args.admin_bind.parse::<IpAddr>()?.is_loopback() {
+            bail!("admin API must bind to a loopback address");
+        }
+        let config = admin::AdminConfig {
+            bind: args.admin_bind.clone(),
+            port: args.admin_port,
+            token,
+            audit_path: args.audit_log.clone(),
+        };
+        admin::start(core.clone(), config, auth_db, auth_cache.clone())
+            .context("start admin API")?;
+    } else {
+        tracing::warn!("LEONIDAMP_SERVER_TOKEN is not set; admin HTTP API disabled");
+    }
+
+    start_handoff(&args)?;
+
+    let backend = if protocol == Protocol::Game {
+        Some(Arc::new(LeonidaBackend::new(
+            core.clone(),
+            auth_cache,
+            &manifests,
+            args.voice_range,
+        )))
+    } else {
+        None
+    };
+    let backend_dyn: Option<Arc<dyn GameBackend>> = backend
+        .as_ref()
+        .map(|backend| backend.clone() as Arc<dyn GameBackend>);
+
     let cfg = ServerConfig {
         bind: args.bind,
         port: args.port,
         max_sessions: args.sessions,
         tick_hz: args.tick_hz,
         snapshot_hz: args.snapshot_hz,
+        compress_snapshots: args.compress_snapshots,
+        rekey_records: pnet_core::packet::DEFAULT_REKEY_RECORDS,
         protocol,
         radius_m: args.radius,
         max_entities: args.entities.min(pnet_core::proto::MAX_ENTITIES),
@@ -257,11 +613,79 @@ fn run(args: ServeArgs) -> Result<()> {
         quiet: args.quiet,
         heartbeat,
         join_public_key,
+        backend: backend_dyn,
+        shutdown: Some(shutdown),
+        metrics: Some(metrics),
     };
+
     let server = Server::new(cfg, secret)?;
-    let report = server.run()?;
+    let result = server.run();
+    if let Some(backend) = &backend {
+        backend.shutdown();
+    }
+    let report = result?;
     if args.quiet {
         println!("{}", serde_json::to_string(&report)?);
     }
     Ok(())
+}
+
+fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
+    let Some(master_url) = args.master_url.clone() else {
+        return Ok(None);
+    };
+    let token = if args.master_token.trim().is_empty() {
+        env_token(&["PNET_MASTER_TOKEN", "LEONIDAMP_MASTER_TOKEN"]).unwrap_or_default()
+    } else {
+        args.master_token.clone()
+    };
+    if token.trim().is_empty() {
+        bail!("--master-url needs --master-token or PNET_MASTER_TOKEN");
+    }
+    let address = args
+        .public_address
+        .clone()
+        .context("--master-url needs --public-address (IP:port)")?;
+    address
+        .parse::<SocketAddr>()
+        .context("--public-address must be an IP and port")?;
+    let public_key_path = args
+        .public_key
+        .clone()
+        .unwrap_or_else(|| args.key.with_file_name("server.pub"));
+    let public_key = std::fs::read(&public_key_path)
+        .with_context(|| format!("read pinned public key {}", public_key_path.display()))?;
+    if public_key.len() != pnet_core::crypto::SERVER_PK_LEN {
+        bail!(
+            "pinned public key must be {} bytes, got {}",
+            pnet_core::crypto::SERVER_PK_LEN,
+            public_key.len()
+        );
+    }
+    let official_token = if args.master_official_token.trim().is_empty() {
+        env_token(&[
+            "LEONIDAMP_MASTER_OFFICIAL_TOKEN",
+            "PNET_MASTER_OFFICIAL_TOKEN",
+        ])
+        .unwrap_or_default()
+    } else {
+        args.master_official_token.clone()
+    };
+    Ok(Some(HeartbeatConfig {
+        master_url,
+        token,
+        address,
+        name: args.registry_name.clone(),
+        region: args.region.clone(),
+        interval_secs: args.master_interval,
+        official_token: (!official_token.trim().is_empty()).then_some(official_token),
+        version: args.registry_version.clone(),
+        transport: "pnet".into(),
+        public_key: BASE64.encode(public_key),
+    }))
+}
+
+#[allow(dead_code)]
+fn _path_is_absolute(path: &Path) -> bool {
+    path.is_absolute()
 }
